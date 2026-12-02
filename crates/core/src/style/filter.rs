@@ -126,11 +126,5 @@ pub fn compile(filter: &J, global_state: &J) -> Option<Expression> {
         return None;
     }
     let expr = if classify(filter) == Class::Legacy { convert(filter) } else { filter.clone() };
-    let spec = json!({
-        "type": "boolean",
-        "default": false,
-        "property-type": "data-driven",
-        "expression": {"interpolated": false, "parameters": ["zoom", "feature"]}
-    });
-    ex::create_expression(&expr, &spec, Some(global_state)).ok()
+    ex::create_filter_expression(&expr, Some(global_state)).ok()
 }

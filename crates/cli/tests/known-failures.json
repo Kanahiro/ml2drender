@@ -19,19 +19,9 @@
   "expression": [
     "collator/variable-gt",
     "collator/variable-lteq",
-    "distance/feature-without-geometry",
-    "distance/missing-coordinates",
-    "distance/null-coordinates",
-    "distance/null-feature",
-    "distance/null-geometry",
-    "distance/object-coordinates",
-    "distance/prototype-geometry-type",
-    "distance/undefined-geometry",
     "filter/bearing",
-    "filter/not-boolean",
     "filter/pitch",
     "filter/pitch-with-global-state",
-    "filter/zoom",
     "pitch/property-unsupported"
   ]
 }

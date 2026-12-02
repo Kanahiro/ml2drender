@@ -9,6 +9,8 @@ use std::fs;
 use std::path::Path;
 
 const ROOT_KEY: &str = "layers[0].paint.some-property";
+/// A fixture whose spec is `{"type": "filter"}` is a layer filter.
+const FILTER_ROOT_KEY: &str = "layers[0].filter";
 const DECIMAL_SIGNIFICANT_FIGURES: i32 = 6;
 
 pub fn run(root: &Path, filter: Option<&str>) {
@@ -62,7 +64,14 @@ fn evaluate_fixture(fixture: &Value) -> Value {
     spec.entry("expression").or_insert(json!({"interpolated": true, "parameters": ["zoom", "feature"]}));
     let spec = Value::Object(spec);
 
-    match create_property_expression(&fixture["expression"], &spec, fixture.get("globalState")) {
+    let filter = fixture["propertySpec"]["type"] == "filter";
+    let root_key = if filter { FILTER_ROOT_KEY } else { ROOT_KEY };
+    let compiled = if filter {
+        ex::create_filter_expression(&fixture["expression"], fixture.get("globalState"))
+    } else {
+        create_property_expression(&fixture["expression"], &spec, fixture.get("globalState"))
+    };
+    match compiled {
         Err(errors) => json!({"compiled": {
             "result": "error",
             "errors": errors.iter().map(|e| json!({"key": e.key, "error": e.message})).collect::<Vec<_>>(),
@@ -99,7 +108,7 @@ fn evaluate_fixture(fixture: &Value) -> Value {
                     match expr.evaluate_without_error_handling(&mut ctx) {
                         Ok(ex::Value::Color(c)) if is_color => json!([c.r, c.g, c.b, c.a]),
                         Ok(v) => v.to_json(),
-                        Err(e) => json!({"error": format!("{ROOT_KEY}{}: {}", e.path, e.message)}),
+                        Err(e) => json!({"error": format!("{root_key}{}: {}", e.path, e.message)}),
                     }
                 })
                 .collect();
