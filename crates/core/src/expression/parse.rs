@@ -65,6 +65,8 @@ pub const SPECIAL_FORMS: &[&str] = &[
     "interpolate",
     "interpolate-hcl",
     "interpolate-lab",
+    "interpolate-oklab",
+    "interpolate-oklch",
     "length",
     "let",
     "literal",
@@ -251,7 +253,9 @@ impl ParseCtx {
             "format" => self.parse_format(args),
             "image" => self.parse_image(args),
             "in" | "index-of" => self.parse_in(op, args),
-            "interpolate" | "interpolate-hcl" | "interpolate-lab" => self.parse_interpolate(op, args),
+            "interpolate" | "interpolate-hcl" | "interpolate-lab" | "interpolate-oklch" | "interpolate-oklab" => {
+                self.parse_interpolate(op, args)
+            }
             "length" => self.parse_length(args),
             "let" => self.parse_let(args),
             "match" => self.parse_match(args),
@@ -747,6 +751,8 @@ impl ParseCtx {
         let space = match op {
             "interpolate-hcl" => ColorSpace::Hcl,
             "interpolate-lab" => ColorSpace::Lab,
+            "interpolate-oklch" => ColorSpace::Oklch,
+            "interpolate-oklab" => ColorSpace::Oklab,
             _ => ColorSpace::Rgb,
         };
         let mut out = if space != ColorSpace::Rgb && self.expected != Some(Type::ColorArray) {

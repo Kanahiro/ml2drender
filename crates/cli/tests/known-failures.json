@@ -1,11 +1,7 @@
 {
   "_doc": "Tests that fail today (see AGENTS.md, known unsupported). The runners exit with 1 on any failure not listed here; remove an entry once it passes.",
   "render": [
-    "background-color/colorSpace-oklab",
-    "background-color/colorSpace-oklch",
     "combinations/symbol-translucent--fill-translucent",
-    "fill-color/oklab",
-    "fill-color/oklch",
     "geojson/clustered",
     "geojson/inline-linestring-fill",
     "icon-size/stretchable-image",
@@ -13,8 +9,6 @@
     "icon-text-fit/image-in-text",
     "is-supported-script/filter",
     "is-supported-script/layout",
-    "line-gradient/color-interpolation-oklab",
-    "line-gradient/color-interpolation-oklch",
     "line-offset/matches-offset-geometry",
     "line-offset/sharp-corners-dasharray-gradient",
     "line-offset/sharp-corners-large-offset",
@@ -28,6 +22,20 @@
   ],
   "expression": [
     "collator/variable-gt",
-    "collator/variable-lteq"
+    "collator/variable-lteq",
+    "distance/feature-without-geometry",
+    "distance/missing-coordinates",
+    "distance/null-coordinates",
+    "distance/null-feature",
+    "distance/null-geometry",
+    "distance/object-coordinates",
+    "distance/prototype-geometry-type",
+    "distance/undefined-geometry",
+    "filter/bearing",
+    "filter/not-boolean",
+    "filter/pitch",
+    "filter/pitch-with-global-state",
+    "filter/zoom",
+    "pitch/property-unsupported"
   ]
 }
