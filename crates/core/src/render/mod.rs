@@ -203,7 +203,8 @@ impl FillBucket {
         let polygons = features
             .iter()
             .enumerate()
-            .filter(|(_, f)| f.ty == GeomType::Polygon)
+            // MapLibre fills any geometry as rings (a line too); points have no area.
+            .filter(|(_, f)| f.ty != GeomType::Point)
             .map(|(i, f)| {
                 let rings = drawn_geometry(ctx, &f.geometry);
                 let polygons = classify_ring_indices(&rings, 500)
@@ -814,8 +815,10 @@ pub fn draw_fill(
                 let vary = vary_of(&tp, pattern_size, &polygon.points, &screen);
                 let mut start = 0;
                 for &len in &polygon.ring_lens {
-                    for i in 1..len {
-                        let (a, b) = (start + i - 1, start + i);
+                    // An open ring (a line) is closed back to its start (`_ringPathIndices`).
+                    let open = len >= 2 && polygon.points[start] != polygon.points[start + len - 1];
+                    for i in 1..len + open as usize {
+                        let (a, b) = (start + i - 1, start + i % len);
                         if ctx.transform.is_projected()
                             && bent(&to_screen, polygon.points[a], polygon.points[b], screen[a], screen[b])
                         {
