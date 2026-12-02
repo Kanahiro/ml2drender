@@ -632,7 +632,9 @@ pub fn apply_text_fit(icon: &PositionedIcon) -> [f64; 4] {
     [left, top, left + width, top + height]
 }
 
-/// `fitIconToText`.
+/// `fitIconToText`: sizes the icon so that, once drawn at `icon_size`, its content covers the text
+/// plus `padding`. The icon is scaled by `icon-size` and the text is not, so the text extent and the
+/// padding are divided by `icon_size` (`offset` is already in icon units).
 pub fn fit_icon_to_text(
     icon: &PositionedIcon,
     text: &Shaping,
@@ -640,21 +642,27 @@ pub fn fit_icon_to_text(
     padding: [f64; 4],
     offset: [f64; 2],
     font_scale: f64,
+    icon_size: f64,
 ) -> PositionedIcon {
+    let (text_scale, padding) = if icon_size > 0.0 {
+        (font_scale / icon_size, padding.map(|p| p * (1.0 / icon_size)))
+    } else {
+        (font_scale, padding)
+    };
     let image = icon.image.clone();
     let size = display_size(&image);
     let collision_padding = image.content.map(|c| {
         let r = image.pixel_ratio;
         [c[0] / r, c[1] / r, size[0] - c[2] / r, size[1] - c[3] / r]
     });
-    let (tl, tr) = (text.left * font_scale, text.right * font_scale);
+    let (tl, tr) = (text.left * text_scale, text.right * text_scale);
     let (left, right) = if fit == "width" || fit == "both" {
         (offset[0] + tl - padding[3], offset[0] + tr + padding[1])
     } else {
         let l = offset[0] + (tl + tr - size[0]) / 2.0;
         (l, l + size[0])
     };
-    let (tt, tb) = (text.top * font_scale, text.bottom * font_scale);
+    let (tt, tb) = (text.top * text_scale, text.bottom * text_scale);
     let (top, bottom) = if fit == "height" || fit == "both" {
         (offset[1] + tt - padding[0], offset[1] + tb + padding[2])
     } else {

@@ -200,6 +200,18 @@ pub fn create_expression(input: &J, spec: &J, global_state: Option<&J>) -> Resul
     create(input, spec, global_state, false)
 }
 
+/// A layer filter (`featureFilter`'s `createExpression` with the `filter` spec): a boolean that may
+/// read `zoom` anywhere.
+pub fn create_filter_expression(input: &J, global_state: Option<&J>) -> Result<Expression, Vec<ParseError>> {
+    let spec = serde_json::json!({
+        "type": "boolean",
+        "default": false,
+        "property-type": "data-driven",
+        "expression": {"interpolated": false, "parameters": ["zoom", "feature"]}
+    });
+    create_expression(input, &spec, global_state)
+}
+
 fn create(input: &J, spec: &J, global_state: Option<&J>, property: bool) -> Result<Expression, Vec<ParseError>> {
     let converted;
     let input = if convert::is_function(input) {

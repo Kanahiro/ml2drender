@@ -71,6 +71,8 @@ fn interpolate_operator(params: &J) -> &'static str {
     match params["colorSpace"].as_str() {
         Some("hcl") => "interpolate-hcl",
         Some("lab") => "interpolate-lab",
+        Some("oklch") => "interpolate-oklch",
+        Some("oklab") => "interpolate-oklab",
         _ => "interpolate",
     }
 }
@@ -96,7 +98,7 @@ fn append_stop(curve: &mut Vec<J>, input: J, output: J, is_step: bool) {
 fn fixup_degenerate_step(e: &mut Vec<J>) {
     if e[0] == "step" && e.len() == 3 {
         e.push(json!(0));
-        let v = e[3].clone();
+        let v = e[2].clone();
         e.push(v);
     }
 }
@@ -117,7 +119,7 @@ fn convert_zoom_and_property(params: &J, spec: &J, stops: &[(J, J)]) -> J {
         by_zoom[i].push((input["value"].clone(), output.clone()));
     }
     let mut inner = serde_json::Map::new();
-    for k in ["type", "property", "default"] {
+    for k in ["type", "property", "default", "colorSpace"] {
         if let Some(v) = params.get(k) {
             inner.insert(k.into(), v.clone());
         }

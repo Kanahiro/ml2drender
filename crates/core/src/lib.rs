@@ -1039,6 +1039,19 @@ impl Renderer {
         Some(render::num(&p.eval(self.transform.zoom, None, None, &self.style.global_state)))
     }
 
+    /// `*-layer-blend` (`normal` if the layer type has none).
+    fn layer_blend(&self, layer: &style::Layer) -> render::raster::LayerBlend {
+        layer
+            .paint
+            .get(&format!("{}-layer-blend", layer.ty))
+            .and_then(|p| {
+                render::raster::LayerBlend::parse(
+                    p.eval(self.transform.zoom, None, None, &self.style.global_state).as_str()?,
+                )
+            })
+            .unwrap_or(render::raster::LayerBlend::Normal)
+    }
+
     fn tile_layers(&self, src: &Source) -> Vec<(RenderTile, Option<Rc<Vec<mvt::Layer>>>, Rc<render::TileBuckets>)> {
         self.resolve(src)
             .0
@@ -1237,11 +1250,25 @@ impl Renderer {
             }
             let raw = self.style.layer_json(&layer.id);
             let direct = direct(layer);
-            if let (Some(wp), Some(o), true) = (&warp, &mut out, direct && warped_pending) {
+            // A raster blending with the map, which a projected view holds in `out`.
+            let blended_raster =
+                warp.is_some() && layer.ty == "raster" && self.layer_blend(layer) != render::raster::LayerBlend::Normal;
+            if let (Some(wp), Some(o), true) = (&warp, &mut out, (direct || blended_raster) && warped_pending) {
                 wp.composite(&mut target, t, o);
                 warped_pending = false;
             }
             warped_pending |= warp.is_some() && !direct;
+            if let (Some(wp), Some(o), true) = (&warp, &mut out, blended_raster) {
+                // Drawn alone into the Mercator picture, warped, then blended into `out`.
+                let Some(src) = layer.source.as_deref().and_then(|s| self.sources.get(s)) else { continue };
+                let (w, h) = (target.w, target.h);
+                self.draw_raster(&mut target, layer, &ctx, src, w, h);
+                let mut off = render::raster::Target { clip: o.clip, ..render::raster::Target::new(o.w, o.h) };
+                wp.composite(&mut target, t, &mut off);
+                o.composite(&off, 1.0, self.layer_blend(layer));
+                warped_pending = false;
+                continue;
+            }
             let (main, lctx) = match &mut out {
                 Some(o) if direct => (o, out_ctx),
                 _ => (&mut target, &ctx),
@@ -1274,19 +1301,22 @@ impl Renderer {
                 continue;
             }
             let Some(src) = layer.source.as_deref().and_then(|s| self.sources.get(s)) else { continue };
-            if layer.ty == "raster" {
-                self.draw_raster(main, layer, lctx, src, lw, lh);
-                continue;
-            }
-            // `*-layer-opacity`: the layer is drawn offscreen, then composited.
-            let layer_opacity = self.layer_opacity(layer);
-            if layer_opacity == Some(0.0) {
+            // `*-layer-opacity` and `*-layer-blend`: the layer is drawn offscreen, then composited.
+            let layer_opacity = self.layer_opacity(layer).unwrap_or(1.0);
+            let blend = self.layer_blend(layer);
+            if layer_opacity == 0.0 {
                 continue;
             }
             let clip = main.clip;
-            let mut offscreen = layer_opacity
-                .filter(|o| *o < 1.0)
-                .map(|_| render::raster::Target { clip, ..render::raster::Target::new(lw, lh) });
+            let mut offscreen = (layer_opacity < 1.0 || blend != render::raster::LayerBlend::Normal)
+                .then(|| render::raster::Target { clip, ..render::raster::Target::new(lw, lh) });
+            if layer.ty == "raster" {
+                self.draw_raster(offscreen.as_mut().unwrap_or(&mut *main), layer, lctx, src, lw, lh);
+                if let Some(off) = &offscreen {
+                    main.composite(off, 1.0, blend);
+                }
+                continue;
+            }
             let dest = offscreen.as_mut().unwrap_or(&mut *main);
             self.with_tiles(lctx, src, layer, (lw, lh, clip), |tiles| match layer.ty.as_str() {
                 "fill" => {
@@ -1337,12 +1367,8 @@ impl Renderer {
                     buckets.remove(&projected);
                 }
             }
-            if let (Some(off), Some(o)) = (offscreen, layer_opacity) {
-                for (i, p) in off.px.iter().enumerate() {
-                    if (p[3] != 0 || p[0] != 0 || p[1] != 0 || p[2] != 0) && main.visible(i) {
-                        main.blend(i, p.map(|c| c as f32 / 255.0 * o as f32));
-                    }
-                }
+            if let Some(off) = &offscreen {
+                main.composite(off, layer_opacity as f32, blend);
             }
         }
         match (&warp, &mut out) {
@@ -1434,11 +1460,13 @@ impl Renderer {
         // buffer can't express, so they draw all layers in style order. Only a background or fill
         // above another visible layer can hide anything.
         let lowest = visible.iter().position(|v| *v);
+        // The pass ends below the first layer that blends in the shader (hidden or not): its
+        // backdrop must not hold the layers above it.
+        let cutoff =
+            self.style.layers.iter().position(|l| self.layer_blend(l).in_shader()).unwrap_or(self.style.layers.len());
         let occlusion = self.style.layers.len() < u16::MAX as usize
             && !self.style.layers.iter().zip(visible).any(|(l, v)| *v && l.ty == "heatmap")
-            && self
-                .style
-                .layers
+            && self.style.layers[..cutoff]
                 .iter()
                 .zip(visible)
                 .enumerate()
@@ -1446,7 +1474,7 @@ impl Renderer {
         if occlusion {
             target.occ = vec![0; target.w * target.h];
             target.cull = true;
-            for (i, layer) in self.style.layers.iter().enumerate().rev() {
+            for (i, layer) in self.style.layers[..cutoff].iter().enumerate().rev() {
                 if !visible[i] {
                     continue;
                 }
@@ -1454,7 +1482,10 @@ impl Renderer {
                 let raw = self.style.layer_json(&layer.id);
                 opaque_drawn[i] = match layer.ty.as_str() {
                     "background" => render::draw_background(target, layer, ctx, raw, render::Pass::Opaque),
-                    "fill" if self.layer_opacity(layer).is_none_or(|o| o >= 1.0) => {
+                    "fill"
+                        if self.layer_opacity(layer).is_none_or(|o| o >= 1.0)
+                            && self.layer_blend(layer) == render::raster::LayerBlend::Normal =>
+                    {
                         let Some(src) = layer.source.as_deref().and_then(|s| self.sources.get(s)) else { continue };
                         self.with_tiles(ctx, src, layer, (target.w, target.h, target.clip), |tiles| {
                             render::draw_fill(target, layer, ctx, tiles, raw, render::Pass::Opaque)
@@ -2711,6 +2742,85 @@ mod tests {
         for x in 6..58 {
             assert_eq!(rgba[(16 * 64 + x) * 4 + 3], 255, "x {x}");
         }
+    }
+
+    #[test]
+    fn projected_rasters_blend_with_the_layers_drawn_directly() {
+        // A gray image multiplied over a fill: the fill is drawn into the output, the image is
+        // warped from the Mercator picture, and the blend needs both.
+        let style = r##"{"version":8,"sources":{
+            "g":{"type":"geojson","data":{"type":"Polygon","coordinates":[[[-60,-60],[0,-60],[0,60],[-60,60],[-60,-60]]]}},
+            "i":{"type":"image","url":"/i.png","coordinates":[[-90,60],[90,60],[90,-60],[-90,-60]]}},
+            "layers":[{"id":"bg","type":"background","paint":{"background-color":"#fff"}},
+            {"id":"f","type":"fill","source":"g","paint":{"fill-color":"#00f"}},
+            {"id":"r","type":"raster","source":"i","paint":{"raster-fade-duration":0,"raster-layer-blend":"multiply"}}]}"##;
+        let png = encode_png(&[128, 128, 128, 255].repeat(16), 4, 4).unwrap();
+        let render = |r: &mut Renderer| {
+            for need in r.needs() {
+                r.provide(&need.url, Some(&png));
+            }
+            r.render().unwrap()
+        };
+        let camera =
+            View { center: [0.0, 0.0], zoom: 0.0, bearing: 0.0, width: 64, height: 64, pixel_ratio: 1.0, margin: 0 };
+        let expected = render(&mut Renderer::new(style, camera).unwrap());
+        let h = 32.0 * 2.0 * std::f64::consts::PI * 6378137.0 / 512.0;
+        let mut r = Renderer::new(style, View::tile(0, 0, 0, 512)).unwrap();
+        r.set_projected_view(&reproject::ProjectedView {
+            projjson: test_crs::projected("Popular Visualisation Pseudo Mercator", test_crs::WGS84, &[]),
+            bbox: [-h, -h, h, h],
+            bearing: 0.0,
+            width: 64,
+            height: 64,
+            pixel_ratio: 1.0,
+            margin: 0,
+        })
+        .unwrap();
+        let actual = render(&mut r);
+        // Inside the fill and the image: blue times gray.
+        let p = (32 * 64 + 20) * 4;
+        assert_eq!(&expected[p..p + 4], &[0, 0, 128, 255]);
+        let far = expected
+            .chunks(4)
+            .zip(actual.chunks(4))
+            .filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 16));
+        assert!(far.count() < 64);
+    }
+
+    #[test]
+    fn projected_dashes_follow_the_offset_line() {
+        // Dashes along a zigzag offset by 20 px: measured along the offset line (longer or shorter
+        // than the line at each turn), as in the Mercator camera. Without it, ~350 px differ.
+        let style = r##"{"version":8,"sources":{"g":{"type":"geojson","data":{"type":"LineString","coordinates":[[-60,-30],[-20,30],[20,-30],[60,30]]}}},
+            "layers":[{"id":"bg","type":"background","paint":{"background-color":"#fff"}},
+            {"id":"l","type":"line","source":"g","paint":{"line-width":3,"line-color":"#000","line-dasharray":[2,2],"line-offset":20}}]}"##;
+        let render = |r: &mut Renderer| {
+            for need in r.needs() {
+                r.provide(&need.url, None);
+            }
+            r.render().unwrap()
+        };
+        let camera =
+            View { center: [0.0, 0.0], zoom: 0.0, bearing: 0.0, width: 512, height: 512, pixel_ratio: 1.0, margin: 0 };
+        let expected = render(&mut Renderer::new(style, camera).unwrap());
+        let h = std::f64::consts::PI * 6378137.0;
+        let mut r = Renderer::new(style, View::tile(0, 0, 0, 512)).unwrap();
+        r.set_projected_view(&reproject::ProjectedView {
+            projjson: test_crs::projected("Popular Visualisation Pseudo Mercator", test_crs::WGS84, &[]),
+            bbox: [-h, -h, h, h],
+            bearing: 0.0,
+            width: 512,
+            height: 512,
+            pixel_ratio: 1.0,
+            margin: 0,
+        })
+        .unwrap();
+        let actual = render(&mut r);
+        let far = expected
+            .chunks(4)
+            .zip(actual.chunks(4))
+            .filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 64));
+        assert!(far.count() < 200);
     }
 
     #[test]

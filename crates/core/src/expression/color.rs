@@ -12,6 +12,9 @@ pub struct Color {
     /// Original non-premultiplied components when constructed with alpha 0
     /// (otherwise they would be lost; needed for interpolation).
     orig: Option<[f64; 4]>,
+    /// Non-premultiplied components of a color outside sRGB, which is clipped to it channel by
+    /// channel but interpolates from where it is.
+    unclipped: Option<[f64; 4]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,6 +22,8 @@ pub enum ColorSpace {
     Rgb,
     Hcl,
     Lab,
+    Oklch,
+    Oklab,
 }
 
 impl Color {
@@ -26,11 +31,13 @@ impl Color {
     pub const TRANSPARENT: Color = Color::premultiplied(0.0, 0.0, 0.0, 0.0);
 
     pub const fn premultiplied(r: f64, g: f64, b: f64, a: f64) -> Color {
-        Color { r, g, b, a, orig: None }
+        Color { r, g, b, a, orig: None, unclipped: None }
     }
 
     pub fn new(r: f64, g: f64, b: f64, a: f64) -> Color {
-        Color { r: r * a, g: g * a, b: b * a, a, orig: if a == 0.0 { Some([r, g, b, a]) } else { None } }
+        let unclipped = [r, g, b].iter().any(|v| *v < 0.0 || *v > 1.0).then_some([r, g, b, a]);
+        let [r, g, b] = if unclipped.is_some() { [r, g, b].map(|v| v.clamp(0.0, 1.0)) } else { [r, g, b] };
+        Color { r: r * a, g: g * a, b: b * a, a, orig: if a == 0.0 { Some([r, g, b, a]) } else { None }, unclipped }
     }
 
     pub fn parse(input: &str) -> Option<Color> {
@@ -44,6 +51,10 @@ impl Color {
         }
         let f = if self.a == 0.0 { f64::INFINITY } else { self.a };
         [self.r / f, self.g / f, self.b / f, self.a]
+    }
+
+    fn unclipped_rgb(&self) -> [f64; 4] {
+        self.unclipped.unwrap_or_else(|| self.rgb())
     }
 
     pub fn to_css_string(&self) -> String {
@@ -61,12 +72,12 @@ impl Color {
         let lerp = |a: f64, b: f64| a + t * (b - a);
         match space {
             ColorSpace::Rgb => {
-                let (f, o) = (from.rgb(), to.rgb());
+                let (f, o) = (from.unclipped_rgb(), to.unclipped_rgb());
                 Color::new(lerp(f[0], o[0]), lerp(f[1], o[1]), lerp(f[2], o[2]), lerp(f[3], o[3]))
             }
             ColorSpace::Hcl => {
-                let [h0, c0, l0, a0] = rgb_to_hcl(from.rgb());
-                let [h1, c1, l1, a1] = rgb_to_hcl(to.rgb());
+                let [h0, c0, l0, a0] = rgb_to_hcl(from.unclipped_rgb());
+                let [h1, c1, l1, a1] = rgb_to_hcl(to.unclipped_rgb());
                 let mut chroma = None;
                 let hue = if !h0.is_nan() && !h1.is_nan() {
                     let mut dh = h1 - h0;
@@ -93,8 +104,37 @@ impl Color {
                 Color::new(r, g, b, a)
             }
             ColorSpace::Lab => {
-                let (f, o) = (rgb_to_lab(from.rgb()), rgb_to_lab(to.rgb()));
+                let (f, o) = (rgb_to_lab(from.unclipped_rgb()), rgb_to_lab(to.unclipped_rgb()));
                 let [r, g, b, a] = lab_to_rgb([lerp(f[0], o[0]), lerp(f[1], o[1]), lerp(f[2], o[2]), lerp(f[3], o[3])]);
+                Color::new(r, g, b, a)
+            }
+            // https://drafts.csswg.org/css-color-4/#interpolation: premultiplied, hue the shorter way.
+            ColorSpace::Oklch => {
+                let [l0, c0, h0, a0] = rgb_to_oklch(from.unclipped_rgb());
+                let [l1, c1, h1, a1] = rgb_to_oklch(to.unclipped_rgb());
+                let (mut hue0, mut hue1) = (if h0.is_nan() { h1 } else { h0 }, if h1.is_nan() { h0 } else { h1 });
+                if hue1 - hue0 > 180.0 {
+                    hue0 += 360.0;
+                } else if hue1 - hue0 < -180.0 {
+                    hue1 += 360.0;
+                }
+                let a = lerp(a0, a1);
+                let div = if a == 0.0 { 1.0 } else { a };
+                let [r, g, b, _] =
+                    oklch_to_rgb([lerp(l0 * a0, l1 * a1) / div, lerp(c0 * a0, c1 * a1) / div, lerp(hue0, hue1), a]);
+                Color::new(r, g, b, a)
+            }
+            ColorSpace::Oklab => {
+                let [l0, x0, y0, a0] = rgb_to_oklab(from.unclipped_rgb());
+                let [l1, x1, y1, a1] = rgb_to_oklab(to.unclipped_rgb());
+                let a = lerp(a0, a1);
+                let div = if a == 0.0 { 1.0 } else { a };
+                let [r, g, b, _] = oklab_to_rgb([
+                    lerp(l0 * a0, l1 * a1) / div,
+                    lerp(x0 * a0, x1 * a1) / div,
+                    lerp(y0 * a0, y1 * a1) / div,
+                    a,
+                ]);
                 Color::new(r, g, b, a)
             }
         }
@@ -115,7 +155,6 @@ fn constrain_angle(a: f64) -> f64 {
 }
 
 fn rgb_to_lab([r, g, b, alpha]: [f64; 4]) -> [f64; 4] {
-    let rgb2xyz = |x: f64| if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) };
     let xyz2lab = |t: f64| if t > T3 { t.powf(1.0 / 3.0) } else { t / T2 + T0 };
     let (r, g, b) = (rgb2xyz(r), rgb2xyz(g), rgb2xyz(b));
     let y = xyz2lab((0.2225045 * r + 0.7168786 * g + 0.0606169 * b) / YN);
@@ -128,14 +167,14 @@ fn rgb_to_lab([r, g, b, alpha]: [f64; 4]) -> [f64; 4] {
         )
     };
     let l = 116.0 * y - 16.0;
-    [if l < 0.0 { 0.0 } else { l }, 500.0 * (x - y), 200.0 * (y - z), alpha]
+    [l, 500.0 * (x - y), 200.0 * (y - z), alpha]
 }
 
 fn lab_to_rgb([l, a, b, alpha]: [f64; 4]) -> [f64; 4] {
     let lab2xyz = |t: f64| if t > T1 { t * t * t } else { T2 * (t - T0) };
     let xyz2rgb = |x: f64| {
-        let x = if x <= 0.00304 { 12.92 * x } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 };
-        x.clamp(0.0, 1.0)
+        let abs = x.abs();
+        if abs <= 0.00304 { 12.92 * x } else { js_sign(x) * (1.055 * abs.powf(1.0 / 2.4) - 0.055) }
     };
     let y = (l + 16.0) / 116.0;
     let x = if a.is_nan() { y } else { y + a / 500.0 };
@@ -147,6 +186,109 @@ fn lab_to_rgb([l, a, b, alpha]: [f64; 4]) -> [f64; 4] {
         xyz2rgb(0.0719453 * x - 0.2289914 * y + 1.4052427 * z),
         alpha,
     ]
+}
+
+/// sRGB transfer function to linear, extended to negative values.
+fn rgb2xyz(x: f64) -> f64 {
+    let abs = x.abs();
+    if abs <= 0.04045 { x / 12.92 } else { js_sign(x) * ((abs + 0.055) / 1.055).powf(2.4) }
+}
+
+fn linear_to_srgb(x: f64) -> f64 {
+    let abs = x.abs();
+    if abs > 0.0031308 { js_sign(x) * (1.055 * abs.powf(1.0 / 2.4) - 0.055) } else { 12.92 * x }
+}
+
+/// `Math.sign` (0 for 0, unlike `f64::signum`).
+fn js_sign(x: f64) -> f64 {
+    if x > 0.0 {
+        1.0
+    } else if x < 0.0 {
+        -1.0
+    } else {
+        x
+    }
+}
+
+type Matrix3 = [[f64; 3]; 3];
+
+// The matrices of https://drafts.csswg.org/css-color-4/#color-conversion-code
+const LINEAR_SRGB_TO_XYZ: Matrix3 = [
+    [506752.0 / 1228815.0, 87881.0 / 245763.0, 12673.0 / 70218.0],
+    [87098.0 / 409605.0, 175762.0 / 245763.0, 12673.0 / 175545.0],
+    [7918.0 / 409605.0, 87881.0 / 737289.0, 1001167.0 / 1053270.0],
+];
+const XYZ_TO_LINEAR_SRGB: Matrix3 = [
+    [12831.0 / 3959.0, -329.0 / 214.0, -1974.0 / 3959.0],
+    [-851781.0 / 878810.0, 1648619.0 / 878810.0, 36519.0 / 878810.0],
+    [705.0 / 12673.0, -2585.0 / 12673.0, 705.0 / 667.0],
+];
+const XYZ_TO_LMS: Matrix3 = [
+    [0.819022437996703, 0.3619062600528904, -0.1288737815209879],
+    [0.0329836539323885, 0.9292868615863434, 0.0361446663506424],
+    [0.0481771893596242, 0.2642395317527308, 0.6335478284694309],
+];
+const LMS_TO_OKLAB: Matrix3 = [
+    [0.210454268309314, 0.7936177747023054, -0.0040720430116193],
+    [1.9779985324311684, -2.42859224204858, 0.450593709617411],
+    [0.0259040424655478, 0.7827717124575296, -0.8086757549230774],
+];
+const OKLAB_TO_LMS: Matrix3 = [
+    [1.0, 0.3963377773761749, 0.2158037573099136],
+    [1.0, -0.1055613458156586, -0.0638541728258133],
+    [1.0, -0.0894841775298119, -1.2914855480194092],
+];
+const LMS_TO_XYZ: Matrix3 = [
+    [1.2268798758459243, -0.5578149944602171, 0.2813910456659647],
+    [-0.0405757452148008, 1.112286803280317, -0.0717110580655164],
+    [-0.0763729366746601, -0.4214933324022432, 1.5869240198367816],
+];
+const LINEAR_DISPLAY_P3_TO_XYZ: Matrix3 = [
+    [608311.0 / 1250200.0, 189793.0 / 714400.0, 198249.0 / 1000160.0],
+    [35783.0 / 156275.0, 247089.0 / 357200.0, 198249.0 / 2500400.0],
+    [0.0, 32229.0 / 714400.0, 5220557.0 / 5000800.0],
+];
+
+fn multiply(m: &Matrix3, [x, y, z]: [f64; 3]) -> [f64; 3] {
+    m.map(|r| r[0] * x + r[1] * y + r[2] * z)
+}
+
+fn rgb_to_oklab([r, g, b, alpha]: [f64; 4]) -> [f64; 4] {
+    let lms = multiply(&XYZ_TO_LMS, multiply(&LINEAR_SRGB_TO_XYZ, [rgb2xyz(r), rgb2xyz(g), rgb2xyz(b)]));
+    let [l, a, b] = multiply(&LMS_TO_OKLAB, lms.map(f64::cbrt));
+    [l, a, b, alpha]
+}
+
+/// A hue is powerless, and missing, at a chroma of at most 0.000004:
+/// https://drafts.csswg.org/css-color-4/#powerless
+fn rgb_to_oklch(rgb: [f64; 4]) -> [f64; 4] {
+    let [l, a, b, alpha] = rgb_to_oklab(rgb);
+    let c = (a * a + b * b).sqrt();
+    if c <= 0.000004 {
+        return [l, 0.0, f64::NAN, alpha];
+    }
+    [l, c, constrain_angle(b.atan2(a).to_degrees()), alpha]
+}
+
+/// A color outside sRGB keeps its channels outside 0..1. Past a chroma of 1e6 the clipped color
+/// stops changing, and the conversion stays finite.
+fn oklch_to_rgb([l, c, h, alpha]: [f64; 4]) -> [f64; 4] {
+    let hue = if h.is_nan() { 0.0 } else { h.to_radians() };
+    let chroma = c.min(1e6);
+    let lms = multiply(&OKLAB_TO_LMS, [l, chroma * hue.cos(), chroma * hue.sin()]);
+    let [r, g, b] = multiply(&XYZ_TO_LINEAR_SRGB, multiply(&LMS_TO_XYZ, lms.map(|v| v * v * v)));
+    [linear_to_srgb(r), linear_to_srgb(g), linear_to_srgb(b), alpha]
+}
+
+fn oklab_to_rgb([l, a, b, alpha]: [f64; 4]) -> [f64; 4] {
+    oklch_to_rgb([l, a.hypot(b), b.atan2(a).to_degrees(), alpha])
+}
+
+/// Display P3 shares sRGB's transfer function: https://drafts.csswg.org/css-color-4/#predefined-display-p3
+fn display_p3_to_rgb([r, g, b, alpha]: [f64; 4]) -> [f64; 4] {
+    let linear = [r, g, b].map(|x| rgb2xyz(x.clamp(-1e6, 1e6)));
+    let [r, g, b] = multiply(&XYZ_TO_LINEAR_SRGB, multiply(&LINEAR_DISPLAY_P3_TO_XYZ, linear)).map(linear_to_srgb);
+    [r, g, b, alpha]
 }
 
 fn rgb_to_hcl(rgb: [f64; 4]) -> [f64; 4] {
@@ -246,9 +388,107 @@ pub fn parse_css_color(input: &str) -> Option<[f64; 4]> {
             n(2)?.clamp(0.0, 100.0),
             if vals.len() == 4 { parse_alpha(n(3)?, vals[3].1) } else { 1.0 },
         ];
-        return if hsla.iter().any(|v| v.is_nan()) { None } else { Some(hsl_to_rgb(hsla)) };
+        if !hsla.iter().any(|v| v.is_nan()) {
+            return Some(hsl_to_rgb(hsla));
+        }
+    }
+    // oklch(62.8% 0.258 29.23), oklch(0.7 40% 0.5turn / 50%), oklch(70% 0 none)
+    if let Some(([l, c, h], a)) = input.strip_prefix("oklch(").and_then(|b| css_args(b, true)) {
+        let v = [
+            color_argument(l, 1.0),
+            color_argument(c, 0.4),
+            color_argument(h, 1.0),
+            a.map_or(1.0, |a| color_argument(a, 1.0)),
+        ];
+        if v.iter().all(|v| v.is_finite()) {
+            return Some(oklch_to_rgb([v[0].clamp(0.0, 1.0), v[1].max(0.0), v[2] % 360.0, v[3].clamp(0.0, 1.0)]));
+        }
+    }
+    // oklab(62.8% 0.225 0.126), oklab(0.7 -40% 20% / 50%), oklab(70% none none)
+    if let Some(([l, x, y], a)) = input.strip_prefix("oklab(").and_then(|b| css_args(b, false)) {
+        let v = [
+            color_argument(l, 1.0),
+            color_argument(x, 0.4),
+            color_argument(y, 0.4),
+            a.map_or(1.0, |a| color_argument(a, 1.0)),
+        ];
+        if v.iter().all(|v| v.is_finite()) {
+            return Some(oklab_to_rgb([v[0].clamp(0.0, 1.0), v[1], v[2], v[3].clamp(0.0, 1.0)]));
+        }
+    }
+    // color(display-p3 1 0.5 0), color(display-p3 100% 50% 0% / 50%), color(display-p3 1 none 0)
+    if let Some(([r, g, b], a)) = input
+        .strip_prefix("color(")
+        .and_then(|b| b.trim_start().strip_prefix("display-p3"))
+        .filter(|b| b.starts_with(char::is_whitespace))
+        .and_then(|b| css_args(b, false))
+    {
+        let v = [
+            color_argument(r, 1.0),
+            color_argument(g, 1.0),
+            color_argument(b, 1.0),
+            a.map_or(1.0, |a| color_argument(a, 1.0)),
+        ];
+        if v.iter().all(|v| v.is_finite()) {
+            return Some(display_p3_to_rgb([v[0], v[1], v[2], v[3].clamp(0.0, 1.0)]));
+        }
     }
     None
+}
+
+/// The three arguments and the optional alpha of `a b c [/ alpha])` (after the opening
+/// parenthesis), each `none` or a CSS number with an optional `%`, the third with an optional
+/// angle unit instead if it is a `hue`.
+fn css_args(body: &str, hue: bool) -> Option<([&str; 3], Option<&str>)> {
+    let body = body.strip_suffix(')')?;
+    let (main, alpha) = match body.split_once('/') {
+        Some((m, a)) => (m, Some(a.trim())),
+        None => (body, None),
+    };
+    let args: Vec<&str> = main.split_whitespace().collect();
+    let [a0, a1, a2] = args[..] else { return None };
+    let valid = |a: &str, unit: &[&str]| {
+        a == "none" || is_css_number(a) || unit.iter().any(|u| a.strip_suffix(u).is_some_and(is_css_number))
+    };
+    let third: &[&str] = if hue { &["deg", "grad", "rad", "turn"] } else { &["%"] };
+    let ok = valid(a0, &["%"])
+        && valid(a1, &["%"])
+        && valid(a2, third)
+        && alpha.is_none_or(|a| !a.contains(char::is_whitespace) && valid(a, &["%"]));
+    ok.then_some(([a0, a1, a2], alpha))
+}
+
+/// `[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?`
+fn is_css_number(s: &str) -> bool {
+    let s = s.strip_prefix(['+', '-']).unwrap_or(s);
+    let (mantissa, exp) = match s.split_once('e') {
+        Some((m, e)) => (m, Some(e.strip_prefix(['+', '-']).unwrap_or(e))),
+        None => (s, None),
+    };
+    let digits = |d: &str| !d.is_empty() && d.bytes().all(|c| c.is_ascii_digit());
+    let mantissa_ok = match mantissa.split_once('.') {
+        Some((i, f)) => (i.is_empty() || digits(i)) && digits(f),
+        None => digits(mantissa),
+    };
+    mantissa_ok && exp.is_none_or(digits)
+}
+
+/// `none` (0), a number, or a number with a `%` (of `percent_reference`) or an angle unit (in
+/// degrees within one turn). The argument is valid (`css_args`).
+fn color_argument(arg: &str, percent_reference: f64) -> f64 {
+    let num = |v: &str| v.parse::<f64>().unwrap_or(f64::NAN);
+    if arg == "none" {
+        return 0.0;
+    }
+    if let Some(v) = arg.strip_suffix('%') {
+        return num(v) / 100.0 * percent_reference;
+    }
+    for (unit, deg) in [("deg", 1.0), ("grad", 0.9), ("rad", 180.0 / std::f64::consts::PI), ("turn", 360.0)] {
+        if let Some(v) = arg.strip_suffix(unit) {
+            return num(v) % (360.0 / deg) * deg;
+        }
+    }
+    num(arg)
 }
 
 fn parse_alpha(a: f64, pct: bool) -> f64 {

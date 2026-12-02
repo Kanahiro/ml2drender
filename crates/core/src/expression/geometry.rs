@@ -28,28 +28,70 @@ fn polygon(v: &J) -> Option<Vec<Vec<P>>> {
     v.as_array()?.iter().map(line).collect()
 }
 
+/// `getSimpleGeometries`: the geometries of a GeoJSON argument, or `None` unless it is well-formed.
+/// Features without geometry (`null`) and geometry collections are skipped.
+fn simple_geometries(g: &J) -> Option<Vec<&J>> {
+    // How deep positions are nested in the `coordinates` of each geometry type.
+    fn depth(ty: &str) -> Option<usize> {
+        Some(match ty {
+            "Point" => 0,
+            "MultiPoint" | "LineString" => 1,
+            "MultiLineString" | "Polygon" => 2,
+            "MultiPolygon" => 3,
+            _ => return None,
+        })
+    }
+    fn valid(c: &J, depth: usize) -> bool {
+        let Some(a) = c.as_array() else { return false };
+        if depth == 0 {
+            return a.len() >= 2 && a.iter().all(J::is_number);
+        }
+        a.iter().all(|c| valid(c, depth - 1))
+    }
+    let is_simple = |g: &J| g["type"].as_str().and_then(depth).is_some_and(|d| valid(&g["coordinates"], d));
+    let o = g.as_object()?;
+    let candidates: Vec<&J> = match o.get("type").and_then(J::as_str) {
+        Some("FeatureCollection") => {
+            let mut c = Vec::new();
+            for f in o.get("features")?.as_array()? {
+                let f = f.as_object()?;
+                match f.get("geometry") {
+                    Some(J::Null) => {}
+                    Some(geom) => c.push(geom),
+                    None => return None,
+                }
+            }
+            c
+        }
+        Some("Feature") => vec![o.get("geometry")?],
+        _ => return is_simple(g).then(|| vec![g]),
+    };
+    let mut out = Vec::new();
+    for c in candidates {
+        if is_simple(c) {
+            out.push(c);
+        } else if c["type"] != "GeometryCollection" {
+            return None;
+        }
+    }
+    Some(out)
+}
+
 /// Polygons of a `within` argument, or `None` if it has none.
 pub fn within_polygons(g: &J) -> Option<Vec<Vec<Vec<P>>>> {
-    let from_geometry = |geom: &J| -> Option<Vec<Vec<Vec<P>>>> {
+    let geometries = simple_geometries(g)?;
+    let polygons = |geom: &J| -> Option<Vec<Vec<Vec<P>>>> {
         match geom["type"].as_str()? {
             "Polygon" => Some(vec![polygon(&geom["coordinates"])?]),
             "MultiPolygon" => geom["coordinates"].as_array()?.iter().map(polygon).collect(),
             _ => None,
         }
     };
-    match g["type"].as_str()? {
-        "FeatureCollection" => {
-            let mut out = Vec::new();
-            for f in g["features"].as_array()? {
-                if let Some(p) = from_geometry(&f["geometry"]) {
-                    out.extend(p);
-                }
-            }
-            (!out.is_empty()).then_some(out)
-        }
-        "Feature" => from_geometry(&g["geometry"]),
-        _ => from_geometry(g),
+    if g["type"] == "FeatureCollection" {
+        let out: Vec<_> = geometries.into_iter().filter_map(polygons).flatten().collect();
+        return (!out.is_empty()).then_some(out);
     }
+    polygons(geometries.first()?)
 }
 
 pub fn distance_geometries(g: &J) -> Option<Vec<SimpleGeometry>> {
@@ -68,15 +110,7 @@ pub fn distance_geometries(g: &J) -> Option<Vec<SimpleGeometry>> {
             _ => vec![],
         }
     }
-    let o = g.as_object()?;
-    match o.get("type")?.as_str() {
-        Some("FeatureCollection") => {
-            Some(g["features"].as_array()?.iter().flat_map(|f| simple(&f["geometry"])).collect())
-        }
-        Some("Feature") => Some(simple(&g["geometry"])),
-        _ if o.contains_key("coordinates") => Some(simple(g)),
-        _ => None,
-    }
+    Some(simple_geometries(g)?.into_iter().flat_map(simple).collect())
 }
 
 fn mercator_x(lng: f64) -> f64 {

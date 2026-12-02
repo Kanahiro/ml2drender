@@ -108,6 +108,8 @@ impl LegacyFunction {
             None | Some("rgb") => ColorSpace::Rgb,
             Some("hcl") => ColorSpace::Hcl,
             Some("lab") => ColorSpace::Lab,
+            Some("oklch") => ColorSpace::Oklch,
+            Some("oklab") => ColorSpace::Oklab,
             Some(_) => return None,
         };
         let parse = has_parse_fn(spec);
@@ -156,7 +158,7 @@ impl LegacyFunction {
             }
             for (z, g) in zooms.iter().zip(groups) {
                 let mut inner = serde_json::Map::new();
-                for k in ["type", "property", "default"] {
+                for k in ["type", "property", "default", "colorSpace"] {
                     if let Some(v) = params.get(k) {
                         inner.insert(k.into(), v.clone());
                     }
