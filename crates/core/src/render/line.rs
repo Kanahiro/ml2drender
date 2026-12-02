@@ -246,7 +246,15 @@ impl Builder {
                     let d = mult(sub(cur, pv), sharp_corner_offset / l);
                     let new_prev = sub(cur, [d[0].round(), d[1].round()]);
                     self.update_distance(pv, new_prev);
-                    self.add_current_vertex(new_prev, pn, 0.0, 0.0, false, None, 0.0);
+                    self.add_current_vertex(
+                        new_prev,
+                        pn,
+                        0.0,
+                        0.0,
+                        false,
+                        Some(offset_near_join(pn, offset_normal)),
+                        fallback,
+                    );
                     prev_vertex = Some(new_prev);
                 }
             }
@@ -348,13 +356,36 @@ impl Builder {
                     let d = mult(sub(nv, cur), sharp_corner_offset / l);
                     let new_cur = add(cur, [d[0].round(), d[1].round()]);
                     self.update_distance(cur, new_cur);
-                    self.add_current_vertex(new_cur, nn, 0.0, 0.0, false, None, 0.0);
+                    self.add_current_vertex(
+                        new_cur,
+                        nn,
+                        0.0,
+                        0.0,
+                        false,
+                        Some(offset_near_join(nn, offset_normal)),
+                        fallback,
+                    );
                     cur = new_cur;
                 }
             }
             current = Some(cur);
         }
     }
+}
+
+/// `offsetNormalNearJoin`: the vector `line-offset` moves a vertex on a segment close to a join
+/// along, `normal` being the segment's unit normal and `offset_normal` the join's. The vertex moves
+/// along the segment as far as the offset corner does, or a corner offset past it folds the offset
+/// line back on itself, and stays one `line-offset` away from the segment.
+fn offset_near_join(normal: P, offset_normal: P) -> P {
+    let across = offset_normal[0] * normal[0] + offset_normal[1] * normal[1];
+    let mut along = sub(offset_normal, mult(normal, across));
+    let max_along = (MAX_OFFSET_MITER_LENGTH * MAX_OFFSET_MITER_LENGTH - 1.0).sqrt();
+    let len = (along[0] * along[0] + along[1] * along[1]).sqrt();
+    if len > max_along {
+        along = mult(along, max_along / len);
+    }
+    add(along, normal)
 }
 
 /// One line-atlas entry (`LineAtlas.addDash`): a signed-distance row (or 2n+1 rows for
