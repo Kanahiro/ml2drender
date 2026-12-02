@@ -8,8 +8,6 @@
     "icon-text-fit/image-in-text",
     "is-supported-script/filter",
     "is-supported-script/layout",
-    "line-offset/sharp-corners-dasharray-gradient",
-    "line-offset/sharp-corners-large-offset",
     "regressions/mapbox-gl-native#11729",
     "symbol-placement/point-polygon-high-zoom",
     "text-arabic/thin-halo",

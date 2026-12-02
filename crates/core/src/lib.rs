@@ -2788,6 +2788,42 @@ mod tests {
     }
 
     #[test]
+    fn projected_dashes_follow_the_offset_line() {
+        // Dashes along a zigzag offset by 20 px: measured along the offset line (longer or shorter
+        // than the line at each turn), as in the Mercator camera. Without it, ~350 px differ.
+        let style = r##"{"version":8,"sources":{"g":{"type":"geojson","data":{"type":"LineString","coordinates":[[-60,-30],[-20,30],[20,-30],[60,30]]}}},
+            "layers":[{"id":"bg","type":"background","paint":{"background-color":"#fff"}},
+            {"id":"l","type":"line","source":"g","paint":{"line-width":3,"line-color":"#000","line-dasharray":[2,2],"line-offset":20}}]}"##;
+        let render = |r: &mut Renderer| {
+            for need in r.needs() {
+                r.provide(&need.url, None);
+            }
+            r.render().unwrap()
+        };
+        let camera =
+            View { center: [0.0, 0.0], zoom: 0.0, bearing: 0.0, width: 512, height: 512, pixel_ratio: 1.0, margin: 0 };
+        let expected = render(&mut Renderer::new(style, camera).unwrap());
+        let h = std::f64::consts::PI * 6378137.0;
+        let mut r = Renderer::new(style, View::tile(0, 0, 0, 512)).unwrap();
+        r.set_projected_view(&reproject::ProjectedView {
+            projjson: test_crs::projected("Popular Visualisation Pseudo Mercator", test_crs::WGS84, &[]),
+            bbox: [-h, -h, h, h],
+            bearing: 0.0,
+            width: 512,
+            height: 512,
+            pixel_ratio: 1.0,
+            margin: 0,
+        })
+        .unwrap();
+        let actual = render(&mut r);
+        let far = expected
+            .chunks(4)
+            .zip(actual.chunks(4))
+            .filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 64));
+        assert!(far.count() < 200);
+    }
+
+    #[test]
     fn coarse_projected_pictures_still_cover_the_view() {
         // Near the pole the Mercator picture would be far larger than the output: it is drawn at a
         // lower pixel ratio, still covering the view up to 85°N.

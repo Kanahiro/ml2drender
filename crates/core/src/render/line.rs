@@ -36,6 +36,8 @@ struct Builder {
     vertices: Vec<Vertex>,
     /// Index of each line's first vertex.
     line_starts: Vec<usize>,
+    /// Each line's `linesofar` per unit of distance (`lineMetrics` clips scale it).
+    line_scales: Vec<f64>,
     triangles: Vec<[u32; 3]>,
     e1: Option<usize>,
     e2: Option<usize>,
@@ -174,6 +176,10 @@ impl Builder {
             self.update_scaled_distance();
             self.max_line_length = self.max_line_length.max(self.total_distance);
         }
+        self.line_scales.push(match self.clip {
+            Some((s, e)) => (e - s) * (MAX_LINE_DISTANCE - 1.0) / self.total_distance,
+            None => 1.0,
+        });
         let mut len = vertices.len();
         while len >= 2 && vertices[len - 1] == vertices[len - 2] {
             len -= 1;
@@ -838,6 +844,16 @@ fn draw_feature(
     let along = (rotations.is_some() && scale_x != 0.0).then(|| {
         edge_anchored(&points, &starts, scale_x / tileratio / dpr / 2f64.powf(ctx.transform.zoom - floor_zoom.max(0.0)))
     });
+    // Dashes are measured along the offset line, longer or shorter than the line at its turns
+    // (`a_offset_distance`): the dash texture x to subtract per vertex. `offset / u_ratio` is the
+    // offset in tile units; projected, it is the offset in pixels of the integer zoom.
+    let dash_shift = (dash.is_some() && offset != 0.0).then(|| {
+        let k = match &along {
+            Some(_) => offset / tileratio / 2f64.powf(ctx.transform.zoom - floor_zoom.max(0.0)) * scale_x,
+            None => offset * EXTENT / (512.0 * 2f64.powf(ctx.transform.zoom - tf.tile.overscaled_z as f64)) * scale_x,
+        };
+        offset_distances(b, along.is_none()).into_iter().map(|d| d * k).collect::<Vec<f64>>()
+    });
     let floorwidth_f = floorwidth as f32;
     let opacity_f = opacity as f32;
     // Projected: segments across a singularity of the projection are left out (see `bent`).
@@ -885,7 +901,7 @@ fn draw_feature(
             let x = match &along {
                 Some(a) => a[point_of[i] as usize],
                 None => v.linesofar * scale_x,
-            };
+            } - dash_shift.as_ref().map_or(0.0, |s| s[i]);
             [if v.round { 1.0 } else { 0.0 }, if v.up { 1.0 } else { -1.0 }, x as f32, v.uv_x]
         });
         let tri = [screen[t[0]], screen[t[1]], screen[t[2]]];
@@ -899,6 +915,33 @@ fn draw_feature(
         }
         raster::triangle(target, Some(tf.mask), tri, vary, &mut shade);
     }
+}
+
+/// `addOffsetDistances`: per vertex, how much longer the `line-offset` line is than the line up to
+/// it, per unit of offset (times the line's `linesofar` per distance if `scaled`). Between two
+/// vertices of a segment, the offset line is longer by the change in how far their offset vectors
+/// reach along it; the vertices of a join share a position and add nothing.
+fn offset_distances(b: &Builder, scaled: bool) -> Vec<f64> {
+    let mut out = Vec::with_capacity(b.vertices.len());
+    for (k, &start) in b.line_starts.iter().enumerate() {
+        let end = b.line_starts.get(k + 1).copied().unwrap_or(b.vertices.len());
+        let scale = if scaled { b.line_scales[k] } else { 1.0 };
+        let mut d = 0.0;
+        let mut prev: Option<(P, P)> = None;
+        for v in &b.vertices[start..end] {
+            let side = if v.up { -1.0 } else { 1.0 };
+            let o = v.offset.map(|o| side * o as f64 / EXTRUDE_SCALE);
+            if let Some((p, po)) = prev {
+                let (dx, dy) = (v.pos[0] - p[0], v.pos[1] - p[1]);
+                if dx != 0.0 || dy != 0.0 {
+                    d += ((o[0] - po[0]) * dx + (o[1] - po[1]) * dy) / dx.hypot(dy);
+                }
+            }
+            out.push(d * scale);
+            prev = Some((v.pos, o));
+        }
+    }
+    out
 }
 
 /// Projected: the dash / pattern position (in repeats, `k` per device pixel) of each line point.
