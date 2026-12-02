@@ -200,6 +200,161 @@ pub fn round(x: f32) -> f32 {
     if (x - t).abs() >= 0.5 { t + 1.0f32.copysign(x) } else { t }
 }
 
+/// `*-layer-blend`: how a layer drawn offscreen composites into the map (GL JS's
+/// `draw_layer_composite.ts` and `layer_composite.fragment.glsl`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LayerBlend {
+    Normal,
+    PlusLighter,
+    Screen,
+    Multiply,
+    Overlay,
+    HardLight,
+    Difference,
+    Exclusion,
+    Darken,
+    Lighten,
+    SoftLight,
+    ColorDodge,
+    ColorBurn,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+}
+
+impl LayerBlend {
+    pub fn parse(s: &str) -> Option<LayerBlend> {
+        use LayerBlend::*;
+        Some(match s {
+            "normal" => Normal,
+            "plus-lighter" => PlusLighter,
+            "screen" => Screen,
+            "multiply" => Multiply,
+            "overlay" => Overlay,
+            "hard-light" => HardLight,
+            "difference" => Difference,
+            "exclusion" => Exclusion,
+            "darken" => Darken,
+            "lighten" => Lighten,
+            "soft-light" => SoftLight,
+            "color-dodge" => ColorDodge,
+            "color-burn" => ColorBurn,
+            "hue" => Hue,
+            "saturation" => Saturation,
+            "color" => Color,
+            "luminosity" => Luminosity,
+            _ => return None,
+        })
+    }
+
+    /// Whether the mode is evaluated in the shader from a copy of the backdrop (no fixed-function
+    /// blend function expresses it). GL JS ends the opaque pass below the first such layer.
+    pub fn in_shader(self) -> bool {
+        !matches!(self, LayerBlend::Normal | LayerBlend::PlusLighter | LayerBlend::Screen)
+    }
+
+    /// The composite of premultiplied `s` (the layer) over premultiplied `d` (the backdrop).
+    fn apply(self, s: Rgba, d: Rgba) -> Rgba {
+        use LayerBlend::*;
+        let (sa, da) = (s[3], d[3]);
+        let (inv_sa, inv_da) = (1.0 - sa, 1.0 - da);
+        let per = |f: &dyn Fn(f32, f32) -> f32| [f(s[0], d[0]), f(s[1], d[1]), f(s[2], d[2]), sa + da * inv_sa];
+        // The modes defined on non-premultiplied colors.
+        let unpremultiplied = |f: &dyn Fn([f32; 3], [f32; 3]) -> [f32; 3]| {
+            let cs = [s[0] / sa, s[1] / sa, s[2] / sa];
+            let cb = if da > 0.0 { [d[0] / da, d[1] / da, d[2] / da] } else { [0.0; 3] };
+            let b = f(cs, cb);
+            let co = |k: usize| inv_da * s[k] + inv_sa * d[k] + sa * da * b[k];
+            [co(0), co(1), co(2), sa + da * inv_sa]
+        };
+        let sep = |f: fn(f32, f32) -> f32| move |cs: [f32; 3], cb: [f32; 3]| [0, 1, 2].map(|k| f(cs[k], cb[k]));
+        match self {
+            // `gl.blendFunc(ONE, ONE_MINUS_SRC_ALPHA)`, `(ONE, ONE)` and `(ONE, ONE_MINUS_SRC_COLOR)`.
+            Normal => [0, 1, 2, 3].map(|k| s[k] + d[k] * inv_sa),
+            PlusLighter => [0, 1, 2, 3].map(|k| s[k] + d[k]),
+            Screen => [0, 1, 2, 3].map(|k| s[k] + d[k] * (1.0 - s[k])),
+            Multiply => per(&|s, d| inv_da * s + inv_sa * d + s * d),
+            Overlay | HardLight => per(&|s, d| {
+                let screen = if self == Overlay { 2.0 * d >= da } else { 2.0 * s >= sa };
+                if screen {
+                    s + d + da * s + sa * d - sa * da - 2.0 * d * s
+                } else {
+                    inv_da * s + inv_sa * d + 2.0 * d * s
+                }
+            }),
+            Difference => per(&|s, d| s + d - 2.0 * (s * da).min(d * sa)),
+            Exclusion => per(&|s, d| s + d - 2.0 * s * d),
+            Darken => per(&|s, d| s + d - (s * da).max(d * sa)),
+            Lighten => per(&|s, d| s + d - (s * da).min(d * sa)),
+            SoftLight => unpremultiplied(&sep(|cs, cb| {
+                if cs >= 0.5 {
+                    let d = if cb <= 0.25 { ((16.0 * cb - 12.0) * cb + 4.0) * cb } else { cb.sqrt() };
+                    cb + (2.0 * cs - 1.0) * (d - cb)
+                } else {
+                    cb - (1.0 - 2.0 * cs) * cb * (1.0 - cb)
+                }
+            })),
+            ColorDodge => unpremultiplied(&sep(|cs, cb| (cb / (1.0 - cs).max(1e-3)).min(1.0))),
+            ColorBurn => unpremultiplied(&sep(|cs, cb| 1.0 - ((1.0 - cb) / cs.max(1e-3)).min(1.0))),
+            Hue => unpremultiplied(&|cs, cb| set_lum(set_sat(cs, sat(cb)), lum(cb))),
+            Saturation => unpremultiplied(&|cs, cb| set_lum(set_sat(cb, sat(cs)), lum(cb))),
+            Color => unpremultiplied(&|cs, cb| set_lum(cs, lum(cb))),
+            Luminosity => unpremultiplied(&|cs, cb| set_lum(cb, lum(cs))),
+        }
+    }
+}
+
+// The non-separable blend modes' helpers of the W3C compositing spec, as GL JS writes them.
+fn lum(c: [f32; 3]) -> f32 {
+    c[0] * 0.3 + c[1] * 0.59 + c[2] * 0.11
+}
+
+fn set_lum(c: [f32; 3], l: f32) -> [f32; 3] {
+    let dl = l - lum(c);
+    let mut c = c.map(|v| v + dl);
+    let l = lum(c);
+    let n = c[0].min(c[1]).min(c[2]);
+    let x = c[0].max(c[1]).max(c[2]);
+    if n < 0.0 {
+        c = c.map(|v| l + (v - l) * l / (l - n));
+    }
+    if x > 1.0 {
+        c = c.map(|v| l + (v - l) * (1.0 - l) / (x - l));
+    }
+    c
+}
+
+fn sat(c: [f32; 3]) -> f32 {
+    c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2])
+}
+
+fn set_sat(c: [f32; 3], s: f32) -> [f32; 3] {
+    let n = c[0].min(c[1]).min(c[2]);
+    let x = c[0].max(c[1]).max(c[2]);
+    if x > n { c.map(|v| (v - n) * s / (x - n)) } else { [0.0; 3] }
+}
+
+impl Target {
+    /// GL JS's `drawLayerComposite`: the layer drawn offscreen into `layer`, times `opacity`,
+    /// composited with `mode` into the pixels of `self` it isn't hidden from.
+    pub fn composite(&mut self, layer: &Target, opacity: f32, mode: LayerBlend) {
+        for (i, p) in layer.px.iter().enumerate() {
+            // The shader discards transparent texels.
+            if p[3] == 0 || !self.visible(i) {
+                continue;
+            }
+            let s = p.map(|c| c as f32 / 255.0 * opacity);
+            if mode == LayerBlend::Normal {
+                self.blend(i, s);
+                continue;
+            }
+            let d = self.px[i].map(|c| c as f32 / 255.0);
+            self.px[i] = mode.apply(s, d).map(|v| round(v.clamp(0.0, 1.0) * 255.0) as u8);
+        }
+    }
+}
+
 /// Pixel coverage mask (like the stencil clip of a tile).
 #[derive(Clone)]
 pub struct Mask {
