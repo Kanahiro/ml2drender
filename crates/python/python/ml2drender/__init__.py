@@ -4,7 +4,7 @@ import asyncio
 import json
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 import httpx
 
@@ -50,6 +50,16 @@ class Renderer:
     exceptions propagate out of the render. By default resources are fetched with HTTPX
     (HTTP 404 means missing). URLs are passed through as written in the style; use absolute URLs.
 
+    ``map_mode`` says how labels are placed, like MapLibre Native's map modes. ``"static"`` places
+    them for the image alone: a label is cut at the image border unless ``margin`` brings in the
+    area around it. ``"tile"`` treats each image as one tile of a grid of unrotated images rendered
+    independently: point labels are not cut by its border. Point labels crossing a tile border are
+    placed first, from the vector tiles' buffers, the same way in both tiles; ``symbol-placement: line``
+    labels and ``symbol-avoid-edges`` labels stay inside the tile, and ``line-center`` labels may be cut
+    at the border (as in MapLibre Native). Render with no ``margin``: a tile then needs
+    only the vector tiles under it, as long as their buffers hold the point labels reaching into it.
+    Raises ``ValueError`` for another ``map_mode``.
+
     Raises ``TypeError`` if ``style`` is not a JSON-serializable dict with a ``layers`` list.
     Not thread-safe: use it from one thread. Requires asyncio.
     """
@@ -58,9 +68,13 @@ class Renderer:
         self,
         style: dict[str, Any],
         load: Callable[[str], Awaitable[bytes | None]] | None = None,
+        map_mode: Literal["static", "tile"] = "static",
     ) -> None:
         if not isinstance(style, dict) or not isinstance(style.get("layers"), list):
             raise TypeError("style must be a dict with a layers list")
+        if map_mode not in ("static", "tile"):
+            raise ValueError("map_mode must be 'static' or 'tile'")
+        self._map_mode = map_mode
         self._style = json.dumps(style)
         self._load = load
         self._native: _native.Renderer | None = None
@@ -108,6 +122,7 @@ class Renderer:
         async with self._lock, AsyncExitStack() as stack:
             if self._native is None:
                 self._native = _native.Renderer(self._style)
+                self._native.set_map_mode(self._map_mode)
             renderer = self._native
             set_view(renderer)
             load = self._load

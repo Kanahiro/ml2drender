@@ -169,6 +169,17 @@ export interface RendererOptions {
    * through as written in the style. Loads within each stage run concurrently. Default: `fetch`.
    */
   loadResource?: (url: string) => Promise<Uint8Array | null>;
+  /**
+   * How labels are placed, like MapLibre Native's map modes. `'static'` (default) places them for the image alone:
+   * a label is cut at the image border unless `margin` brings in the area around it. `'tile'` treats each image as
+   * one tile of a grid of unrotated images rendered independently: point labels are not cut by its border. Point
+   * labels crossing a tile border are placed first, from the vector tiles' buffers, the same way in both tiles;
+   * `symbol-placement: line` labels and `symbol-avoid-edges` labels stay inside the tile, and `line-center` labels may
+   * be cut at the border (as in MapLibre Native). Render with no `margin`: a tile then needs only the vector
+   * tiles under it, as long as their buffers (e.g. Planetiler's per-layer `buffer`) hold the point labels reaching
+   * into it.
+   */
+  mapMode?: 'static' | 'tile';
 }
 
 /** The addon's sans-IO renderer. Calls on one renderer must not overlap. */
@@ -178,6 +189,7 @@ interface NativeRenderer {
   setProjectedView(view: ProjectedBox & { projjson: string }): void;
   /** `grid` is the tile matrix set as JSON text. */
   setProjectedTile(projjson: string, grid: string, tile: Tile): void;
+  setMapMode(mode: 'static' | 'tile'): void;
   setProjectedCamera(projjson: string, grid: string, view: View): void;
   /** URLs still needed: sources, then tiles, then glyph ranges, each stage found from the last. */
   needs(): Promise<string[]>;
@@ -243,15 +255,21 @@ function styleJson(style: StyleSpecification): string {
 export class Renderer {
   readonly #style: string;
   readonly #loadResource: NonNullable<RendererOptions['loadResource']>;
+  readonly #mapMode: 'static' | 'tile';
   #native: NativeRenderer | undefined;
   #queue: Promise<unknown> = Promise.resolve();
 
   /**
    * @param style - The style, with absolute resource URLs. Throws a `TypeError` if it is not a style object.
+   * Throws a `RangeError` for an unknown `options.mapMode`.
    */
   constructor(style: StyleSpecification, options: RendererOptions = {}) {
     this.#style = styleJson(style);
     this.#loadResource = options.loadResource ?? fetchResource;
+    this.#mapMode = options.mapMode ?? 'static';
+    if (this.#mapMode !== 'static' && this.#mapMode !== 'tile') {
+      throw new RangeError("mapMode must be 'static' or 'tile'");
+    }
   }
 
   /**
@@ -290,7 +308,11 @@ export class Renderer {
   }
 
   async #draw(setView: (native: NativeRenderer) => void): Promise<Uint8Array> {
-    const native = this.#native ??= new binding.Renderer(this.#style);
+    if (!this.#native) {
+      this.#native = new binding.Renderer(this.#style);
+      this.#native.setMapMode(this.#mapMode);
+    }
+    const native = this.#native;
     setView(native);
     for (let round = 0; ; round++) {
       const urls = await native.needs();

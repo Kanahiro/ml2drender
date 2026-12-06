@@ -148,6 +148,17 @@ impl Renderer {
         with(&self.inner, |r| r.set_keep_buckets(keep))
     }
 
+    /// `"static"` or `"tile"` (see `MapMode`).
+    #[napi]
+    pub fn set_map_mode(&self, mode: String) -> Result<()> {
+        let mode = match mode.as_str() {
+            "static" => ml2drender::MapMode::Static,
+            "tile" => ml2drender::MapMode::Tile,
+            _ => return Err(Error::from_reason("mapMode must be 'static' or 'tile'")),
+        };
+        with(&self.inner, |r| r.set_map_mode(mode))
+    }
+
     /// URLs of the resources still needed before `render`.
     #[napi(ts_return_type = "Promise<string[]>")]
     pub fn needs(&self) -> AsyncTask<Needs> {

@@ -51,6 +51,24 @@ pub struct Resource {
     pub url: String,
 }
 
+/// How symbols are laid out and placed (MapLibre Native's `MapMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MapMode {
+    /// One self-contained image: labels are placed for the view alone (and the source tiles
+    /// around it, which a `margin` brings in).
+    #[default]
+    Static,
+    /// The view is one tile of a grid of equal, unrotated views rendered independently (like
+    /// Native's `MapMode::Tile`): point labels are not cut by its border. Point labels crossing a
+    /// tile border are placed first, from the source tiles' buffers, the same way in both tiles;
+    /// `symbol-placement: line` labels and `symbol-avoid-edges` labels stay inside the tile, and
+    /// `line-center` labels are placed after them and may be cut, as in Native. Needs no `margin`, so a tile
+    /// needs only the source tiles under it, as long as their buffers hold the point labels
+    /// reaching into it. With a margin, those labels come from the neighbor tiles instead, and
+    /// the tile is the same as without when the buffers hold them.
+    Tile,
+}
+
 /// What to render: a Web Mercator camera plus output size.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct View {
@@ -125,8 +143,9 @@ struct Source {
     /// Decoded tiles; `None` when the host could not fetch (or decode) it.
     tiles: HashMap<TileId, Option<TileData>>,
     /// GeoJSON tiles and overzoom slices shared by glyph discovery and all style layers.
-    /// Include the data tile so fallback parents cannot share the wrong slice.
-    vector_layers: std::cell::RefCell<HashMap<(TileId, TileId), Rc<Vec<mvt::Layer>>>>,
+    /// Include the data tile so fallback parents cannot share the wrong slice, and whether the
+    /// slice keeps a whole tile of buffer for points (`MapMode::Tile`).
+    vector_layers: std::cell::RefCell<HashMap<(TileId, TileId, bool), Rc<Vec<mvt::Layer>>>>,
     /// Layer buckets by (data tile, canonical tile, overscaled zoom), kept across views.
     buckets: std::cell::RefCell<HashMap<(TileId, TileId, u8), Rc<render::TileBuckets>>>,
     /// The latest `Renderer::clock` each data tile (GeoJSON: canonical tile) was needed or
@@ -243,6 +262,8 @@ pub struct Renderer {
     keep_buckets: bool,
     /// Set by `set_export_source`: the source `needs` and `export_tile` are about.
     export: Option<String>,
+    /// See `set_map_mode`.
+    map_mode: MapMode,
 }
 
 fn tilejson_from(json: &J, overrides: &J) -> TileJson {
@@ -479,6 +500,7 @@ impl Renderer {
             projected: None,
             keep_buckets: true,
             export: None,
+            map_mode: MapMode::Static,
         };
         r.set_max_zoom(22.0);
         Ok(r)
@@ -524,6 +546,21 @@ impl Renderer {
     /// memory (WASM memory never shrinks, so its peak is what a host must fit).
     pub fn set_keep_buckets(&mut self, keep: bool) {
         self.keep_buckets = keep;
+    }
+
+    /// Lays out and places symbols as `mode` describes (`MapMode::Static` by default).
+    pub fn set_map_mode(&mut self, mode: MapMode) {
+        if mode == self.map_mode {
+            return;
+        }
+        self.map_mode = mode;
+        // Free the overzoom slices and symbol buckets of the previous mode (their keys include
+        // it); the glyphs needed change with the points the slices keep.
+        for src in self.sources.values_mut() {
+            src.vector_layers.get_mut().clear();
+            src.buckets.get_mut().clear();
+        }
+        *self.glyph_dependencies.get_mut() = None;
     }
 
     pub fn set_ticket(&mut self, ticket: u64) {
@@ -756,7 +793,7 @@ impl Renderer {
             let evicted: hash::HashSet<TileId> = old.into_iter().take(excess).map(|(_, id)| id).collect();
             last_used.retain(|id, _| !evicted.contains(id));
             src.tiles.retain(|id, _| !evicted.contains(id));
-            src.vector_layers.get_mut().retain(|(data, _), _| !evicted.contains(data));
+            src.vector_layers.get_mut().retain(|(data, _, _), _| !evicted.contains(data));
             src.buckets.get_mut().retain(|(data, _, _), _| !evicted.contains(data));
         }
     }
@@ -999,6 +1036,8 @@ impl Renderer {
     }
 
     fn tile_layers(&self, src: &Source) -> Vec<(RenderTile, Option<Rc<Vec<mvt::Layer>>>, Rc<render::TileBuckets>)> {
+        // Tile mode slices overzoomed tiles with a whole tile of buffer for points.
+        let points = self.map_mode == MapMode::Tile;
         self.resolve(src)
             .0
             .into_iter()
@@ -1007,16 +1046,18 @@ impl Renderer {
                     Data::GeoJson(g) => Some(Rc::clone(
                         src.vector_layers
                             .borrow_mut()
-                            .entry((rt.canonical, rt.canonical))
+                            .entry((rt.canonical, rt.canonical, false))
                             .or_insert_with(|| Rc::new(vec![g.tile(rt.canonical.z, rt.canonical.x, rt.canonical.y)])),
                     )),
                     Data::Tiled(_) => match src.tiles.get(&data_id).cloned().flatten() {
                         Some(TileData::Vector(ls)) if data_id == rt.canonical => Some(ls),
-                        Some(TileData::Vector(ls)) => Some(Rc::clone(
-                            src.vector_layers.borrow_mut().entry((data_id, rt.canonical)).or_insert_with(|| {
-                                Rc::new(ls.iter().map(|l| mvt::slice_layer(l, data_id, rt.canonical)).collect())
-                            }),
-                        )),
+                        Some(TileData::Vector(ls)) => {
+                            let slice = || {
+                                Rc::new(ls.iter().map(|l| mvt::slice_layer(l, data_id, rt.canonical, points)).collect())
+                            };
+                            let key = (data_id, rt.canonical, points);
+                            Some(Rc::clone(src.vector_layers.borrow_mut().entry(key).or_insert_with(slice)))
+                        }
                         _ => None,
                     },
                     _ => None,
@@ -1352,14 +1393,15 @@ impl Renderer {
                 leader_of.insert(&layer.id, i);
                 continue;
             }
-            let builder = symbol::layout::Builder { layer, ctx, glyphs: &self.glyphs, raw };
+            let tile_mode = self.map_mode == MapMode::Tile;
+            let builder = symbol::layout::Builder { layer, ctx, glyphs: &self.glyphs, raw, tile_mode };
             let mut buckets = Vec::new();
             for (rt, tl, tile_buckets) in self.tile_layers(src) {
                 let l = self.source_layer(src, layer, tl.as_deref()).unwrap_or(&empty);
                 let tf = render::TileFeatures { tile: rt, mask: &no_mask, layer: l, buckets: Some(&tile_buckets) };
                 // The layout is camera-independent except for the world copy (in its tile) and the
                 // pixel ratio (icon scaling and the sprite); placement is redone each render.
-                let key = format!("{}\0{}\0{}", layer.layout_group, rt.wrap, t.pixel_ratio);
+                let key = format!("{}\0{}\0{}\0{}", layer.layout_group, rt.wrap, t.pixel_ratio, tile_mode);
                 buckets.push(tf.bucket_keyed(&key, || builder.build(&tf)));
             }
             leader_of.insert(&layer.id, symbol_layers.len());
@@ -1381,7 +1423,7 @@ impl Renderer {
                 symbol::placement::LayerBuckets { layer, raw, buckets, group }
             })
             .collect();
-        let placements = symbol::placement::place(ctx, &placement_input);
+        let placements = symbol::placement::place(ctx, &placement_input, self.map_mode == MapMode::Tile);
         (symbol_layers, leader_of, placements)
     }
 
@@ -1910,6 +1952,168 @@ mod tests {
         let src = &shared.sources["g"];
         assert!(src.last_used.borrow().len() <= MAX_CACHED_TILES + 16);
         assert!(src.buckets.borrow().len() <= MAX_CACHED_TILES + 16);
+    }
+
+    #[test]
+    fn tile_mode_labels_match_across_tile_borders() {
+        // Overlapping icons around the border of the z2 tiles 1/1 and 2/1 (and lines with
+        // icons along them across it); the GeoJSON tiles' buffer holds them all.
+        let mut features = Vec::new();
+        for i in 0..120 {
+            let (lng, lat) = (((i * 37) % 41) as f64 / 41.0 * 16.0 - 8.0, ((i * 53) % 97) as f64 / 97.0 * 60.0 + 5.0);
+            features.push(serde_json::json!({"type": "Feature", "properties": {}, "geometry": {"type": "Point", "coordinates": [lng, lat]}}));
+        }
+        for i in 0..6 {
+            let lat = 10.0 + i as f64 * 10.0;
+            features.push(serde_json::json!({"type": "Feature", "properties": {}, "geometry": {"type": "LineString", "coordinates": [[-40.0, lat], [40.0, lat + 3.0]]}}));
+        }
+        let style = serde_json::json!({"version": 8, "sprite": "/sprite", "sources": {"g": {"type": "geojson", "buffer": 512, "data": {"type": "FeatureCollection", "features": features}}}, "layers": [
+            {"id": "lines", "type": "symbol", "source": "g", "filter": ["==", ["geometry-type"], "LineString"], "layout": {"icon-image": "marker", "icon-size": 2, "symbol-placement": "line", "symbol-spacing": 60}},
+            {"id": "points", "type": "symbol", "source": "g", "filter": ["==", ["geometry-type"], "Point"], "layout": {"icon-image": "marker", "icon-size": 3}},
+        ]})
+        .to_string();
+        let png = encode_png(&[0, 0, 0, 255].repeat(64), 8, 8).unwrap();
+        let render = |mode: MapMode, x: u32| {
+            let mut r = Renderer::new(&style, View::tile(2, x, 1, 512)).unwrap();
+            r.set_map_mode(mode);
+            for need in r.needs() {
+                let json = r#"{"marker":{"x":0,"y":0,"width":8,"height":8,"pixelRatio":1}}"#;
+                r.provide(&need.url, Some(if need.url.ends_with(".json") { json.as_bytes() } else { &png }));
+            }
+            assert!(r.needs().is_empty());
+            r.render().unwrap()
+        };
+        // Rows where the left tile's last column and the right tile's first column disagree,
+        // and rows where a label crosses the border.
+        let seam = |mode: MapMode| {
+            let (left, right) = (render(mode, 1), render(mode, 2));
+            let row = |rgba: &[u8], y: usize, x: usize| rgba[(y * 512 + x) * 4 + 3] > 0;
+            let broken = (0..512).filter(|&y| row(&left, y, 511) != row(&right, y, 0)).count();
+            let crossing = (0..512).filter(|&y| row(&left, y, 511) && row(&right, y, 0)).count();
+            (broken, crossing)
+        };
+        let (broken, crossing) = seam(MapMode::Tile);
+        assert_eq!(broken, 0);
+        assert!(crossing > 0);
+        // Placed for the view alone, labels are cut at its border.
+        assert!(seam(MapMode::Static).0 > 0);
+    }
+
+    #[test]
+    fn tile_mode_margin_changes_nothing() {
+        // Overlapping icons of two layers (one with sort keys) around a block of z12 tiles. A tile
+        // drawn with its neighbors (a margin) places its labels from them; alone, from its buffer.
+        let mut seed = 11u64;
+        let mut rand = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let at = |x: f64, y: f64| {
+            let n = 4096.0;
+            [x / n * 360.0 - 180.0, (std::f64::consts::PI * (1.0 - 2.0 * y / n)).sinh().atan().to_degrees()]
+        };
+        let features: Vec<_> = (0..900)
+            .map(|i| {
+                let p = at(2199.0 + rand() * 5.0, 1342.0 + rand() * 5.0);
+                let (size, dx, dy) = (1.5 + rand() * 4.5, (rand() - 0.5) * 16.0, (rand() - 0.5) * 6.0);
+                serde_json::json!({"type": "Feature", "properties": {"rank": i % 5, "big": i % 7 == 0, "size": size, "offset": [dx, dy]}, "geometry": {"type": "Point", "coordinates": p}})
+            })
+            .collect();
+        let style = serde_json::json!({"version": 8, "sprite": "/sprite", "sources": {"g": {"type": "geojson", "buffer": 512, "data": {"type": "FeatureCollection", "features": features}}}, "layers": [
+            {"id": "big", "type": "symbol", "source": "g", "filter": ["get", "big"], "layout": {"icon-image": "marker", "icon-size": ["get", "size"], "icon-offset": ["get", "offset"]}},
+            {"id": "small", "type": "symbol", "source": "g", "filter": ["!", ["get", "big"]], "layout": {"icon-image": "marker", "icon-size": ["get", "size"], "icon-offset": ["get", "offset"], "symbol-sort-key": ["get", "rank"]}},
+        ]})
+        .to_string();
+        let png = encode_png(&[0, 0, 0, 255].repeat(64), 8, 8).unwrap();
+        let render = |view: View| {
+            let mut r = Renderer::new(&style, view).unwrap();
+            r.set_map_mode(MapMode::Tile);
+            for need in r.needs() {
+                let json = r#"{"marker":{"x":0,"y":0,"width":8,"height":8,"pixelRatio":1}}"#;
+                r.provide(&need.url, Some(if need.url.ends_with(".json") { json.as_bytes() } else { &png }));
+            }
+            assert!(r.needs().is_empty());
+            r.render().unwrap()
+        };
+        for (x, y) in (0..16).map(|i| (2200 + i % 4, 1343 + i / 4)) {
+            let alone = render(View::tile(12, x, y, 512));
+            assert!(alone.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+            for margin in [64, 256] {
+                assert!(alone == render(View { margin, ..View::tile(12, x, y, 512) }), "12/{x}/{y} margin {margin}");
+            }
+        }
+    }
+
+    #[test]
+    fn tile_mode_line_center_labels_may_cross_the_border() {
+        // An icon at the center of a line across the border of the z2 tiles 1/1 and 2/1 (0°).
+        // Native keeps `line` labels inside the tile, not `line-center` ones: the icon is drawn,
+        // cut at the border, in both tiles.
+        let line = serde_json::json!({"type": "LineString", "coordinates": [[-6.0, 40.0], [6.0, 40.0]]});
+        let style = serde_json::json!({"version": 8, "sprite": "/sprite", "sources": {"g": {"type": "geojson", "data": line}}, "layers": [
+            {"id": "s", "type": "symbol", "source": "g", "layout": {"icon-image": "marker", "icon-size": 3, "symbol-placement": "line-center"}},
+        ]})
+        .to_string();
+        let png = encode_png(&[0, 0, 0, 255].repeat(64), 8, 8).unwrap();
+        for x in [1, 2] {
+            let mut r = Renderer::new(&style, View::tile(2, x, 1, 512)).unwrap();
+            r.set_map_mode(MapMode::Tile);
+            for need in r.needs() {
+                let json = r#"{"marker":{"x":0,"y":0,"width":8,"height":8,"pixelRatio":1}}"#;
+                r.provide(&need.url, Some(if need.url.ends_with(".json") { json.as_bytes() } else { &png }));
+            }
+            let rgba = r.render().unwrap();
+            let edge = if x == 1 { 511 } else { 0 };
+            assert!((0..512).any(|y| rgba[(y * 512 + edge) * 4 + 3] > 0), "tile 2/{x}/1");
+        }
+    }
+
+    #[test]
+    fn reused_renderer_matches_fresh_renders_across_map_modes() {
+        // Overlapping icons over z1 vector tiles drawn at z3: overzoom slices keep more points
+        // in tile mode, and the symbol buckets keep the anchors in the buffer.
+        let style = r#"{"version":8,"sprite":"/sprite","sources":{"v":{"type":"vector","tiles":["/{z}/{x}/{y}"],"maxzoom":1}},"layers":[{"id":"s","type":"symbol","source":"v","source-layer":"pts","layout":{"icon-image":"marker","icon-size":8}}]}"#;
+        let png = encode_png(&[0, 0, 0, 255].repeat(64), 8, 8).unwrap();
+        let points: Vec<Vec<[i32; 2]>> = (0..160).map(|i| vec![[(i * 37) % 4096, (i * 53 * 7) % 4096]]).collect();
+        let feature =
+            |geometry| mvt::Feature { id: None, ty: mvt::GeomType::Point, properties: Default::default(), geometry };
+        let tile = mvt::encode(&[mvt::Layer {
+            name: "pts".into(),
+            extent: 4096,
+            features: points.into_iter().map(|p| feature(vec![p])).collect(),
+        }]);
+        let render = |r: &mut Renderer| {
+            for need in r.needs() {
+                let json = r#"{"marker":{"x":0,"y":0,"width":8,"height":8,"pixelRatio":1}}"#;
+                let data = match need.url.as_str() {
+                    u if u.ends_with(".json") => json.as_bytes(),
+                    u if u.ends_with(".png") => &png,
+                    _ => &tile,
+                };
+                r.provide(&need.url, Some(data));
+            }
+            assert!(r.needs().is_empty());
+            r.render().unwrap()
+        };
+        let fresh = |mode: MapMode, view: View| {
+            let mut r = Renderer::new(style, view).unwrap();
+            r.set_map_mode(mode);
+            render(&mut r)
+        };
+        let (a, b) = (View::tile(3, 1, 1, 512), View::tile(3, 2, 1, 512));
+        let mut shared = Renderer::new(style, a).unwrap();
+        let static_a = render(&mut shared);
+        assert_eq!(static_a, fresh(MapMode::Static, a));
+        shared.set_map_mode(MapMode::Tile);
+        for view in [a, b] {
+            shared.set_view(view);
+            assert_eq!(render(&mut shared), fresh(MapMode::Tile, view), "{view:?}");
+        }
+        shared.set_view(a);
+        let tile_a = render(&mut shared);
+        assert_ne!(tile_a, static_a, "the modes place the labels differently");
+        shared.set_map_mode(MapMode::Static);
+        assert_eq!(render(&mut shared), static_a);
     }
 
     #[test]

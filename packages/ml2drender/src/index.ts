@@ -239,6 +239,17 @@ export interface InitOptions {
     /** Milliseconds; 0 or `Infinity` included. Default: 300 000 (5 minutes). */
     ttlMs?: number;
   };
+  /**
+   * How labels are placed, like MapLibre Native's map modes. `'static'` (default) places them for the image alone:
+   * a label is cut at the image border unless `margin` brings in the area around it. `'tile'` treats each image as
+   * one tile of a grid of unrotated images rendered independently: point labels are not cut by its border. Point
+   * labels crossing a tile border are placed first, from the vector tiles' buffers, the same way in both tiles;
+   * `symbol-placement: line` labels and `symbol-avoid-edges` labels stay inside the tile, and `line-center` labels may
+   * be cut at the border (as in MapLibre Native). Render with no `margin`: a tile then needs only the vector
+   * tiles under it, as long as their buffers (e.g. Planetiler's per-layer `buffer`) hold the point labels reaching
+   * into it.
+   */
+  mapMode?: 'static' | 'tile';
 }
 
 interface WasmExports {
@@ -252,6 +263,7 @@ interface WasmExports {
   renderer_set_projected_view(handle: number, projjsonPtr: number, projjsonLen: number, minX: number, minY: number, maxX: number, maxY: number, bearing: number, width: number, height: number, pixelRatio: number, margin: number): number;
   renderer_set_ticket(handle: number, ticket: number): void;
   renderer_set_keep_buckets(handle: number, keep: number): void;
+  renderer_set_map_mode(handle: number, mode: number): number;
   renderer_needs(handle: number): number;
   renderer_provide(handle: number, urlPtr: number, urlLen: number, dataPtr: number, dataLen: number, found: number): void;
   renderer_render(handle: number, oldest: number): number;
@@ -471,6 +483,7 @@ export class MapRenderer {
   private readonly original: StyleSpecification;
   private readonly loadResource: NonNullable<InitOptions['loadResource']>;
   private readonly ttlMs: number;
+  private readonly mapMode: 'static' | 'tile';
 
   private constructor(
     module: WebAssembly.Module | undefined,
@@ -480,6 +493,7 @@ export class MapRenderer {
     original: StyleSpecification,
     loadResource: NonNullable<InitOptions['loadResource']>,
     ttlMs: number,
+    mapMode: 'static' | 'tile',
   ) {
     this.module = module;
     this.instance = instance;
@@ -488,6 +502,7 @@ export class MapRenderer {
     this.original = original;
     this.loadResource = loadResource;
     this.ttlMs = ttlMs;
+    this.mapMode = mapMode;
   }
 
   /** Snapshot a style object and load the renderer. Resource URLs are passed to `loadResource` as written. */
@@ -495,9 +510,11 @@ export class MapRenderer {
     const ttlMs = options.cache?.ttlMs ?? DEFAULT_TTL_MS;
     if (ttlMs !== Infinity) nonnegative(ttlMs, 'cache.ttlMs');
     const loadResource = options.loadResource ?? fetchResource;
+    const mapMode = options.mapMode ?? 'static';
+    if (mapMode !== 'static' && mapMode !== 'tile') throw new RangeError("mapMode must be 'static' or 'tile'");
     const prepared = prepareStyle(style);
     const instance = ttlMs === 0 ? sharedWasm(options.wasm) : loadWasm(options.wasm);
-    return new MapRenderer(options.wasm, instance, await instance, prepared, structuredClone(style), loadResource, ttlMs);
+    return new MapRenderer(options.wasm, instance, await instance, prepared, structuredClone(style), loadResource, ttlMs, mapMode);
   }
 
   /** Fetch required resources and return a new RGBA image of a Web Mercator camera. */
@@ -742,6 +759,7 @@ export class MapRenderer {
       if (!handle) throw new Error(decoder.decode(this.output()));
       // A core that is not reused drops buckets as soon as they are drawn.
       if (this.ttlMs === 0) this.wasm.renderer_set_keep_buckets(handle, 0);
+      if (this.mapMode === 'tile') this.wasm.renderer_set_map_mode(handle, 1);
       core = { handle, createdAt: now, active: 0, retired: this.ttlMs === 0 };
       if (!core.retired) this.core = core;
     }

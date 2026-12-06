@@ -46,6 +46,7 @@ The renderer fetches TileJSON, GeoJSON, sprites, tiles and glyph ranges with the
 | Option | Default | Description |
 |---|---|---|
 | `loadResource` | HTTP `fetch` | `(url: string) => Promise<Uint8Array \| null>`, for authentication, caching or non-HTTP sources. Return `null` only for a missing resource; reject for other failures. Loads within a stage run concurrently. Fetched bytes are not cached: cache in your loader if needed. |
+| `mapMode` | `'static'` | How labels are placed, like MapLibre Native's map modes. `'static'` places them for the image alone, so a label is cut at the image border unless `margin` brings in the area around it. `'tile'` treats each image as one tile of a grid of unrotated images rendered independently: point labels are not cut by a tile border. Point labels crossing a border are placed first, from the vector tiles' buffers, the same way in both tiles; `symbol-placement: line` labels and `symbol-avoid-edges` labels stay inside the tile, and `line-center` labels may be cut at the border (as in MapLibre Native). Render tiles with no `margin`: each then needs only the vector tiles under it, as long as their buffers hold the point labels reaching into it (Planetiler's OpenMapTiles profile keeps 64–256 px for POIs and places). Throws a `RangeError` for another value. |
 
 ### `renderer.renderView(view)`
 

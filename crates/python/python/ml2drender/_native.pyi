@@ -60,6 +60,8 @@ class Renderer:
     """
 
     def __init__(self, style: str) -> None: ...
+    def set_map_mode(self, mode: str) -> None:
+        """Lay out and place labels as ``mode`` says: ``"static"`` or ``"tile"``. Raises ``ValueError`` otherwise."""
     def set_view(self, view: View) -> None:
         """Point the renderer at a camera, keeping the resources and tiles it has."""
     def set_projected_view(self, projjson: str, view: ProjectedBox) -> None:

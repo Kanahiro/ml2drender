@@ -113,6 +113,7 @@ Takes a style object (the official `StyleSpecification` type) and loads the WASM
 | `loadResource` | HTTP `fetch` | `(url) => Promise<Uint8Array \| null>`. Fetches tiles, TileJSON, sprites and glyphs. Return `null` (HTTP 404) for a missing resource and rendering goes on without it; any other failure should reject. Concurrency limits, retries and caching belong here. |
 | `wasm` | bundled WASM | A compiled `WebAssembly.Module`. Required in Node.js and Cloudflare Workers. |
 | `cache.ttlMs` | `300_000` | How long the renderer inside WASM (decoded tiles, geometry, glyphs) is reused across renders. `0` creates and frees one per render, for the least memory; `Infinity` never expires. |
+| `mapMode` | `'static'` | How labels are placed, like MapLibre Native's map modes. `'static'` places them for the image alone, so a label is cut at the image border unless `margin` brings in the area around it. `'tile'` treats each image as one tile of a grid of unrotated images rendered independently: point labels are not cut by a tile border. Point labels crossing a border are placed first, from the vector tiles' buffers, the same way in both tiles; `symbol-placement: line` labels and `symbol-avoid-edges` labels stay inside the tile, and `line-center` labels may be cut at the border (as in MapLibre Native). Render tiles with no `margin`: each then needs only the vector tiles under it, as long as their buffers hold the point labels reaching into it (Planetiler's OpenMapTiles profile keeps 64–256 px for POIs and places). |
 
 Concurrent requests for the same URL are fetched once. Fetched bytes are not cached: rely on the browser's HTTP cache, or cache inside `loadResource` (for example with the Cache API on Workers).
 
@@ -141,7 +142,7 @@ Each one fetches what it needs and resolves to a `RenderedImage` of all the styl
 All of them also accept two options:
 
 - `pixelRatio` (default 1): the output has CSS px × `pixelRatio` pixels.
-- `margin` (default 0): extra CSS px drawn on every side and then cropped. This reduces symbols that go missing because their anchor is just outside a tile.
+- `margin` (default 0): extra CSS px drawn on every side and then cropped. This reduces symbols that go missing because their anchor is just outside a tile. For tiles, `mapMode: 'tile'` does that without the margin's extra tiles.
 
 A `RenderedImage` has:
 

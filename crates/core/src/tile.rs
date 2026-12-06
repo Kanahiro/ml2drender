@@ -91,6 +91,11 @@ impl Transform {
         }
     }
 
+    /// The requested output size in CSS px (`width` and `height` add the margin).
+    pub fn viewport_size(&self) -> [f64; 2] {
+        self.viewport_size
+    }
+
     /// Extend coverage without constraining the camera again or shifting its pixel grid.
     pub fn set_margin(&mut self, margin: u32) {
         let margin = (margin as f64 * self.pixel_ratio).round() / self.pixel_ratio;

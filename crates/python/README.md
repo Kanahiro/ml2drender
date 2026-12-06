@@ -65,7 +65,7 @@ async with httpx.AsyncClient(headers={"Authorization": "Bearer ..."}, follow_red
 
 | | |
 |---|---|
-| `Renderer(style, load=None)` | A renderer of `style` (the style JSON as a `dict`), fixed for its life. `load` is an optional async `load(url) -> bytes \| None`. Not thread-safe. |
+| `Renderer(style, load=None, map_mode="static")` | A renderer of `style` (the style JSON as a `dict`), fixed for its life. `load` is an optional async `load(url) -> bytes \| None`. `map_mode` is `"static"` or `"tile"` (see below). Not thread-safe. |
 | `await renderer.render_view(view)` | Non-premultiplied RGBA8 pixels (`bytes`, row by row) of `view`, after loading the resources it needs. Requires asyncio. |
 | `View(center, zoom, width, height, bearing=0.0, pixel_ratio=1.0, margin=0)` | A Web Mercator camera. `center` is (lng, lat) in degrees; `zoom` is the MapLibre zoom (the world is `512 * 2**zoom` CSS pixels wide); `bearing` is degrees clockwise. The image is `width` x `height` CSS pixels, times `pixel_ratio` in pixels. `margin` CSS pixels are drawn around it and cropped, so labels near the edge are placed as in a larger map. |
 | `View.tile(z, x, y, tile_size=256)` | The XYZ tile `z/x/y`, `tile_size` CSS pixels square. |
@@ -80,6 +80,8 @@ async with httpx.AsyncClient(headers={"Authorization": "Bearer ..."}, follow_red
 | `encode_png(rgba, width, height)` | Lossless PNG. |
 | `encode_webp(rgba, width, height)` | Lossless WebP. |
 | `encode_jpeg(rgba, width, height, quality=90)` | JPEG, flattened over black. |
+
+`map_mode` says how labels are placed, like MapLibre Native's map modes. `"static"` places them for the image alone, so a label is cut at the image border unless `margin` brings in the area around it. `"tile"` treats each image as one tile of a grid of unrotated images rendered independently: point labels are not cut by a tile border. Point labels crossing a border are placed first, from the vector tiles' buffers, the same way in both tiles; `symbol-placement: line` labels and `symbol-avoid-edges` labels stay inside the tile, and `line-center` labels may be cut at the border (as in MapLibre Native). Render tiles with no `margin`: each then needs only the vector tiles under it, as long as their buffers hold the point labels reaching into it (Planetiler's OpenMapTiles profile keeps 64–256 px for POIs and places). Another `map_mode` raises `ValueError`.
 
 Layers of types the renderer does not draw (fill-extrusion) are skipped; rewrite them in the style beforehand if you want them drawn.
 

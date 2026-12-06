@@ -83,6 +83,17 @@ impl Renderer {
         Ok(Renderer(ml2drender::Renderer::new(style, ml2drender::View::tile(0, 0, 0, 256)).map_err(error)?))
     }
 
+    /// Lay out and place labels as `mode` says: `"static"` or `"tile"` (see `MapMode`).
+    fn set_map_mode(&mut self, mode: &str) -> PyResult<()> {
+        let mode = match mode {
+            "static" => ml2drender::MapMode::Static,
+            "tile" => ml2drender::MapMode::Tile,
+            _ => return Err(pyo3::exceptions::PyValueError::new_err("map_mode must be 'static' or 'tile'")),
+        };
+        self.0.set_map_mode(mode);
+        Ok(())
+    }
+
     /// Point the renderer at a camera, keeping the resources it has.
     fn set_view(&mut self, view: View) {
         self.0.set_view(view.0);

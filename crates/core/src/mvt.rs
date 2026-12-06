@@ -294,7 +294,9 @@ fn inflate_gzip(data: &[u8]) -> Option<Vec<u8>> {
 /// maxzoom is cut out of the parent tile, rescaled to the same extent and clipped with a buffer.
 /// The buckets read these float coordinates (not the re-encoded MVT, which only feeds queries),
 /// so they are rounded as `loadGeometry` does, at EXTENT to keep the precision of that rounding.
-pub fn slice_layer(layer: &Layer, parent: crate::tile::TileId, target: crate::tile::TileId) -> Layer {
+/// With `points` (`MapMode::Tile`), points keep a buffer of a whole tile: point labels reaching
+/// into the tile from its neighbors are placed from it.
+pub fn slice_layer(layer: &Layer, parent: crate::tile::TileId, target: crate::tile::TileId, points: bool) -> Layer {
     const EXTENT: f64 = 8192.0;
     let extent = layer.extent as f64;
     let scale = (1u64 << (target.z - parent.z)) as f64;
@@ -310,6 +312,7 @@ pub fn slice_layer(layer: &Layer, parent: crate::tile::TileId, target: crate::ti
             .iter()
             .map(|r| r.iter().map(|p| [p[0] as f64 * scale - ox, p[1] as f64 * scale - oy]).collect())
             .collect();
+        let (lo, hi) = if points && f.ty == GeomType::Point { (-extent, 2.0 * extent) } else { (lo, hi) };
         let clipped = clip_axis(&clip_axis(&geom, f.ty, lo, hi, 0), f.ty, lo, hi, 1);
         if clipped.is_empty() {
             continue;
