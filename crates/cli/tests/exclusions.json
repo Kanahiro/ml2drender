@@ -21,6 +21,7 @@
     "showOverdrawInspector": "debug overlay",
     "showPadding": "debug overlay",
     "localIdeographFontFamily": "browser-side local font rendering",
-    "addFakeCanvas": "canvas source (browser only)"
+    "addFakeCanvas": "canvas source (browser only)",
+    "antialias": "MSAA canvas; rendered like GL without MSAA"
   }
 }

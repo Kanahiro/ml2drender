@@ -176,13 +176,16 @@ impl GeoJsonIndex {
             merged.extend(right.into_iter().map(|f| shift(f, -1.0)));
             features = merged;
         }
-        // Clustering only takes the (wrapped) points; other geometries are dropped.
+        // Clustering only takes the points; other geometries are dropped. Only the positions inside
+        // the world: `getTile` looks across the antimeridian by itself, so a world copy would be
+        // counted twice (geojson-vt `isClustered`).
         let cluster = options.cluster.take().map(|o| {
             let points = features
                 .iter()
                 .flat_map(|f| match &f.geom {
                     Geom::Points(ps) => ps
                         .iter()
+                        .filter(|p| p[0] >= 0.0 && p[0] < 1.0)
                         .map(|p| crate::supercluster::Point {
                             id: f.id.clone(),
                             xy: [p[0], p[1]],

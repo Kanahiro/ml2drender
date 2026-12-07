@@ -1,7 +1,10 @@
 //! Symbol bucket construction (`SymbolBucket.populate` + `performSymbolLayout`): text and icon
 //! evaluation, shaping, anchors, quads and collision boxes for one tile of one layer.
 
+use std::borrow::Cow;
+
 use super::anchors::{self, Anchor, P};
+use super::arabic;
 use super::glyphs::{BORDER, Glyphs};
 use super::shaping::{self, IMAGE_PADDING, ONE_EM, PositionedIcon, SHAPING_DEFAULT_OFFSET, Shaping, Tex, WritingMode};
 use super::unicode;
@@ -191,6 +194,9 @@ pub struct SymbolBucket {
     pub icon_size: SizeData,
     pub sdf_icons: bool,
     pub icons_need_linear: bool,
+    /// Whether any label is in a cursive script, whose joined letters a halo drawn in the same
+    /// pass as the text would cut through (`hasCursiveText`).
+    pub has_cursive_text: bool,
     pub icons_in_text: bool,
     /// `(sort key, first instance, end instance)`.
     pub sort_key_ranges: Vec<(f64, usize, usize)>,
@@ -336,6 +342,9 @@ pub fn feature_text(
             Some("lowercase") => s.text = s.text.to_lowercase(),
             _ => {}
         }
+        if let Cow::Owned(shaped) = arabic::shape(&s.text) {
+            s.text = shaped;
+        }
     }
     FeatureText { text: Some(text), font_stack }
 }
@@ -442,6 +451,7 @@ impl Builder<'_> {
             icon_size: SizeData::new(layer.layout("icon-size"), zoom, gs),
             sdf_icons: false,
             icons_need_linear: false,
+            has_cursive_text: false,
             icons_in_text: false,
             sort_key_ranges: Vec::new(),
             tile_pixel_ratio,
@@ -496,6 +506,9 @@ impl Builder<'_> {
                 continue;
             }
             let FeatureText { text, font_stack } = feature_text(self.layer, self.ctx, &tile, self.raw, &f);
+            if let Some(t) = &text {
+                bucket.has_cursive_text |= t.sections.iter().any(|s| !super::unicode::allows_letter_spacing(&s.text));
+            }
             let icon = if has_icon { feature_icon(self.layer, self.ctx, &tile, self.raw, &f) } else { None };
             if text.is_none() && icon.is_none() {
                 continue;
@@ -700,10 +713,19 @@ impl Builder<'_> {
                 _ => [0.0; 4],
             };
             if let (true, Some(v)) = (bucket.allow_vertical_placement, &vertical) {
-                vertical_icon = Some(shaping::fit_icon_to_text(icon, v, &fit, padding, icon_offset, font_scale));
+                vertical_icon =
+                    Some(shaping::fit_icon_to_text(icon, v, &fit, padding, icon_offset, font_scale, layout_icon_size));
             }
             if let Some((_, text)) = horizontal.first() {
-                shaped_icon = Some(shaping::fit_icon_to_text(icon, text, &fit, padding, icon_offset, font_scale));
+                shaped_icon = Some(shaping::fit_icon_to_text(
+                    icon,
+                    text,
+                    &fit,
+                    padding,
+                    icon_offset,
+                    font_scale,
+                    layout_icon_size,
+                ));
             }
         }
         let default_shaping = horizontal.first().map(|h| h.1.clone());
@@ -727,6 +749,7 @@ impl Builder<'_> {
             icon_padding,
             icon_offset,
             layout_text_size,
+            layout_icon_size,
             sizes,
             has_icon_text_fit: fit != "none",
             variable: &variable,
@@ -909,7 +932,7 @@ impl Builder<'_> {
         let mut icon_box = None;
         let mut num_icon_vertices = 0;
         if let Some(icon) = c.shaped_icon {
-            let quads = icon_quads(icon, icon_rotate, c.is_sdf_icon, c.has_icon_text_fit);
+            let quads = icon_quads(icon, icon_rotate, c.is_sdf_icon, c.has_icon_text_fit, c.layout_icon_size);
             icon_box = collision_box(
                 &anchor,
                 CollisionShape::Icon(icon),
@@ -923,7 +946,7 @@ impl Builder<'_> {
             bucket.icon.push(symbol(quads, icon_size, c.icon_offset, WritingMode::Horizontal));
             icon_index = Some(bucket.icon.len() - 1);
             if let Some(vi) = c.vertical_icon {
-                let quads = icon_quads(vi, icon_rotate, c.is_sdf_icon, c.has_icon_text_fit);
+                let quads = icon_quads(vi, icon_rotate, c.is_sdf_icon, c.has_icon_text_fit, c.layout_icon_size);
                 bucket.icon.push(symbol(quads, icon_size, c.icon_offset, WritingMode::Vertical));
                 vertical_icon_index = Some(bucket.icon.len() - 1);
             }
@@ -1040,6 +1063,7 @@ struct AddSymbol<'a> {
     icon_padding: [f64; 4],
     icon_offset: P,
     layout_text_size: f64,
+    layout_icon_size: f64,
     sizes: &'a Sizes<'a>,
     has_icon_text_fit: bool,
     variable: &'a Option<Vec<(String, P)>>,
@@ -1273,9 +1297,18 @@ fn glyph_quads(
 }
 
 /// `getIconQuads`, including nine-patch stretching for `icon-text-fit`.
-fn icon_quads(icon: &PositionedIcon, rotate_deg: f64, is_sdf: bool, has_icon_text_fit: bool) -> Vec<Quad> {
+/// `getIconQuads`. The parts of a stretchable image that are not stretched (the pixel offsets)
+/// grow with `icon_size` (the size at the zoom the tile is laid out for), border included, like
+/// the rest of the icon.
+fn icon_quads(
+    icon: &PositionedIcon,
+    rotate_deg: f64,
+    is_sdf: bool,
+    has_icon_text_fit: bool,
+    icon_size: f64,
+) -> Vec<Quad> {
     let image = &icon.image;
-    let pixel_ratio = image.pixel_ratio;
+    let pixel_scale = icon_size / image.pixel_ratio;
     let (image_w, image_h) = (image.image.w as f64, image.image.h as f64);
     let mut b = [icon.left, icon.top, icon.right, icon.bottom];
     let full = |len: f64| vec![[0.0, len]];
@@ -1331,9 +1364,9 @@ fn icon_quads(icon: &PositionedIcon, rotate_deg: f64, is_sdf: bool, has_icon_tex
             corners,
             tex: Tex::Image(image.clone()),
             rect: [IMAGE_PADDING + x1, IMAGE_PADDING + y1, x2 - x1, y2 - y1],
-            pixel_offset_tl: [left_px / pixel_ratio, top_px / pixel_ratio],
-            pixel_offset_br: [right_px / pixel_ratio, bottom_px / pixel_ratio],
-            min_font_scale: [fc_w / pixel_ratio / icon_w, fc_h / pixel_ratio / icon_h],
+            pixel_offset_tl: [left_px * pixel_scale, top_px * pixel_scale],
+            pixel_offset_br: [right_px * pixel_scale, bottom_px * pixel_scale],
+            min_font_scale: [fc_w * pixel_scale / icon_w, fc_h * pixel_scale / icon_h],
             glyph_offset: [0.0, 0.0],
             section: 0,
             is_sdf,

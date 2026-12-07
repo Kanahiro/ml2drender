@@ -111,15 +111,36 @@ impl<'a> LineProjector<'a> {
         }
         let next = self.vertex(next_index as usize, cache);
         let n = offset_normal(sub(next, current), line_offset_y, direction as f64);
-        let r = line_intersection(
-            offset_prev,
-            offset_current,
-            [current[0] + n[0], current[1] + n[1]],
-            [next[0] + n[0], next[1] + n[1]],
-        )
-        .unwrap_or(offset_current);
+        // Where the line doubles back, the offset segments are parallel but for rounding error and
+        // their intersection lands arbitrarily far (maybe behind the segment's start, laying the
+        // glyphs out backwards): they are joined at the offset vertex instead (`isLineDoublingBack`).
+        let r = if self.doubles_back(index, direction, start, end) {
+            offset_current
+        } else {
+            line_intersection(
+                offset_prev,
+                offset_current,
+                [current[0] + n[0], current[1] + n[1]],
+                [next[0] + n[0], next[1] + n[1]],
+            )
+            .unwrap_or(offset_current)
+        };
         cache.offsets.insert(index, r);
         r
+    }
+
+    /// Whether the line turns straight back on itself at vertex `index`, walked in `direction`
+    /// (tile coordinates are integers, so the test is exact). A line end or a zero-length segment
+    /// is no turn.
+    fn doubles_back(&self, index: usize, direction: isize, start: usize, end: usize) -> bool {
+        let (prev, next) = (index as isize - direction, index as isize + direction);
+        if prev.min(next) < start as isize || prev.max(next) >= end as isize {
+            return false;
+        }
+        let v = |i: isize| self.bucket.line_vertices[i as usize].0;
+        let (a, b, c) = (v(prev), v(index as isize), v(next));
+        let (din, dout) = (sub(b, a), sub(c, b));
+        din[0] * dout[1] - din[1] * dout[0] == 0.0 && din[0] * dout[0] + din[1] * dout[1] < 0.0
     }
 
     /// `placeGlyphAlongLine`.

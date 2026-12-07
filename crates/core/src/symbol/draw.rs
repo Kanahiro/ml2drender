@@ -305,7 +305,7 @@ fn draw_pass(
             Filter::Nearest
         };
         let mode = |halo: bool, plain: bool| Mode { halo, plain, is_text, filter };
-        let passes: Vec<Mode> = if has_halo && glyph_overlap {
+        let passes: Vec<Mode> = if has_halo && (glyph_overlap || is_text && bucket.has_cursive_text) {
             vec![mode(true, false), mode(false, true)]
         } else {
             vec![mode(has_halo, true)]
