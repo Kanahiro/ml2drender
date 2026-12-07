@@ -29,10 +29,12 @@ impl View {
         pixel_ratio: f64,
         margin: u32,
     ) -> Self {
-        View(ml2drender::View { center: [center.0, center.1], zoom, bearing, width, height, pixel_ratio, margin })
+        let center = [center.0, center.1];
+        View(ml2drender::View { center, zoom, bearing, width, height, pixel_ratio, margin, tiled: false })
     }
 
-    /// The XYZ tile `z/x/y` of the Web Mercator grid, `tile_size` CSS pixels square.
+    /// The XYZ tile `z/x/y` of the Web Mercator grid, `tile_size` CSS pixels square, with labels
+    /// placed so that tiles rendered separately join (see `ml2drender::View::tiled`).
     #[staticmethod]
     #[pyo3(signature = (z, x, y, tile_size = 256))]
     fn tile(z: u8, x: u32, y: u32, tile_size: u32) -> Self {
@@ -81,17 +83,6 @@ impl Renderer {
     #[new]
     fn new(style: &str) -> PyResult<Self> {
         Ok(Renderer(ml2drender::Renderer::new(style, ml2drender::View::tile(0, 0, 0, 256)).map_err(error)?))
-    }
-
-    /// Lay out and place labels as `mode` says: `"static"` or `"tile"` (see `MapMode`).
-    fn set_map_mode(&mut self, mode: &str) -> PyResult<()> {
-        let mode = match mode {
-            "static" => ml2drender::MapMode::Static,
-            "tile" => ml2drender::MapMode::Tile,
-            _ => return Err(pyo3::exceptions::PyValueError::new_err("map_mode must be 'static' or 'tile'")),
-        };
-        self.0.set_map_mode(mode);
-        Ok(())
     }
 
     /// Point the renderer at a camera, keeping the resources it has.

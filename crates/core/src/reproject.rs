@@ -37,6 +37,9 @@ pub struct ProjectedView {
     pub pixel_ratio: f64,
     /// CSS pixels rendered around the view before cropping to the requested output size.
     pub margin: u32,
+    /// The view is one tile of a grid of equal, unrotated views (set by [`ProjectedView::tile`]):
+    /// labels are placed so that the tiles join (see [`View::tiled`]).
+    pub tiled: bool,
 }
 
 /// The tile grid of a CRS, which a CRS does not have by itself: tiles z/x/y (x east, y south) for
@@ -185,6 +188,7 @@ impl ProjectedView {
             height: side(dy),
             pixel_ratio,
             margin,
+            tiled: false,
         }
     }
 
@@ -200,6 +204,7 @@ impl ProjectedView {
             height: ((tile_size as f64 * aspect).round() as u32).max(1),
             pixel_ratio: 1.0,
             margin: 0,
+            tiled: true,
         })
     }
 
@@ -223,6 +228,7 @@ impl ProjectedView {
             height: view.height,
             pixel_ratio: view.pixel_ratio,
             margin: view.margin,
+            tiled: false,
         })
     }
 }
@@ -373,6 +379,7 @@ impl Warp {
             height: h.ceil() as u32 + pad,
             pixel_ratio: view.pixel_ratio,
             margin: 0,
+            tiled: false,
         };
         warp.nodes = nodes;
         Ok((warp, Some(mercator)))
@@ -876,6 +883,7 @@ mod tests {
             height: 256,
             pixel_ratio: 2.0,
             margin: 4,
+            tiled: false,
         };
         let camera = ProjectedView::camera(&crs, &grid, &view).unwrap();
         assert_eq!(camera.bbox, [132.0, 37.0, 136.0, 39.0]);
@@ -942,6 +950,7 @@ mod tests {
             height: 512,
             pixel_ratio: 1.0,
             margin: 0,
+            tiled: false,
         };
         let (warp, _) = Warp::new(&view).unwrap();
         let m = |lng: f64, lat: f64| [tile::mercator_x(lng), tile::mercator_y(lat)];
@@ -970,6 +979,7 @@ mod tests {
             height: 256,
             pixel_ratio: 1.0,
             margin: 0,
+            tiled: false,
         };
         let (warp, _) = Warp::new(&view).unwrap();
         let m = |lng: f64, lat: f64| [tile::mercator_x(lng), tile::mercator_y(lat)];
@@ -1008,6 +1018,7 @@ mod tests {
             height: 512,
             pixel_ratio: 1.0,
             margin: 0,
+            tiled: false,
         };
         let (warp, _) = Warp::new(&view).unwrap();
         let m = |lng: f64, lat: f64| [tile::mercator_x(lng), tile::mercator_y(lat)];
@@ -1051,6 +1062,7 @@ mod tests {
             height: 128,
             pixel_ratio: 1.0,
             margin: 0,
+            tiled: false,
         };
         let (warp, _) = Warp::new(&view).unwrap();
         for (i, m) in warp.pixel_world().iter().enumerate() {
@@ -1072,6 +1084,7 @@ mod tests {
             height: 100,
             pixel_ratio: 1.0,
             margin: 0,
+            tiled: false,
         };
         let (warp, mercator) = Warp::new(&view).unwrap();
         let s = warp.world_to_screen([tile::mercator_x(7.5), tile::mercator_y(4.0)]);
@@ -1092,6 +1105,7 @@ mod tests {
             height: 100,
             pixel_ratio: 1.0,
             margin: 8,
+            tiled: false,
         };
         let (warp, mercator) = Warp::new(&polar).unwrap();
         let m = mercator.unwrap();
@@ -1122,6 +1136,7 @@ mod tests {
                 height: 256,
                 pixel_ratio: 2.0,
                 margin: 64,
+                tiled: false,
             };
             let (warp, mercator) = Warp::new(&view).unwrap();
             (mercator.unwrap().zoom, warp.picture_ratio)

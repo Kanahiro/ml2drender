@@ -338,7 +338,7 @@ fn inside_tile(b: [f64; 4], e: [f64; 4]) -> bool {
     b[0] >= e[0] && b[1] >= e[1] && b[2] < e[2] && b[3] < e[3]
 }
 
-/// `MapMode::Tile` (Native's `TilePlacement`): the view is one tile of a grid of equal views
+/// A tile view (`View::tiled`; Native's `TilePlacement`): the view is one tile of a grid of equal views
 /// placed independently. Point labels crossing a tile border are placed first, in an order both
 /// tiles agree on, so that each tile keeps the same of them.
 struct TileState {
@@ -384,10 +384,10 @@ impl TileState {
 type OwnedTiles = crate::hash::HashSet<(u8, i32, u32, u32)>;
 
 /// Place all symbol layers (top-most first). Returns, per layer and bucket, the placement of
-/// each instance. `tile_mode`: see `MapMode::Tile`.
-pub fn place(ctx: &Ctx, layers: &[LayerBuckets], tile_mode: bool) -> Vec<Vec<Vec<InstancePlacement>>> {
+/// each instance. `tiled`: the view is a tile (see `View::tiled`).
+pub fn place(ctx: &Ctx, layers: &[LayerBuckets], tiled: bool) -> Vec<Vec<Vec<InstancePlacement>>> {
     let t = ctx.transform;
-    let padding = if tile_mode { TILE_VIEWPORT_PADDING } else { VIEWPORT_PADDING };
+    let padding = if tiled { TILE_VIEWPORT_PADDING } else { VIEWPORT_PADDING };
     let mut index = CollisionIndex::new(t.width, t.height, padding);
     let mut out: Vec<Vec<Vec<InstancePlacement>>> = layers
         .iter()
@@ -420,12 +420,12 @@ pub fn place(ctx: &Ctx, layers: &[LayerBuckets], tile_mode: bool) -> Vec<Vec<Vec
             Some((res, parts))
         })
         .collect();
-    // Tile mode keeps the anchors in each tile's buffer; a tile drawn with its neighbor leaves
+    // A tile view keeps the anchors in each tile's buffer; a tile drawn with its neighbor leaves
     // the neighbor's labels to it.
     let owned: Vec<OwnedTiles> = layers
         .iter()
         .map(|lb| {
-            if !tile_mode {
+            if !tiled {
                 return OwnedTiles::default();
             }
             lb.buckets
@@ -437,10 +437,10 @@ pub fn place(ctx: &Ctx, layers: &[LayerBuckets], tile_mode: bool) -> Vec<Vec<Vec
     let mut placers: crate::hash::HashMap<(usize, usize), BucketPlacer> = Default::default();
     let placer = |li: usize, bi: usize| -> BucketPlacer {
         let (res, _) = plans[li].as_ref().expect("a layer with buckets");
-        BucketPlacer::new(ctx, &layers[li], res, &layers[li].buckets[bi], padding, &owned[li], tile_mode)
+        BucketPlacer::new(ctx, &layers[li], res, &layers[li].buckets[bi], padding, &owned[li], tiled)
     };
     let mut seen: crate::hash::HashSet<(usize, usize, usize)> = Default::default();
-    let mut tile = tile_mode.then(|| TileState::new(t, padding));
+    let mut tile = tiled.then(|| TileState::new(t, padding));
     if let Some(ts) = &mut tile {
         // Point labels crossing a tile border, by bucket part (`priority`), then crossing both
         // borders, the longer cut-off part, the anchor and the text. A bucket part is a layer's
@@ -456,8 +456,9 @@ pub fn place(ctx: &Ctx, layers: &[LayerBuckets], tile_mode: bool) -> Vec<Vec<Vec
             }
             for &(key, bi, start, end) in parts {
                 let p = placers.entry((li, bi)).or_insert_with(|| placer(li, bi));
+                // Per bucket, as Native (`symbol-avoid-edges` may depend on the tile's zoom).
                 if p.avoid_edges.is_some() {
-                    break;
+                    continue;
                 }
                 if part.is_some_and(|q| q != (li, key)) {
                     ts.priority += 1;
@@ -538,7 +539,7 @@ struct BucketPlacer<'a> {
     ctx: &'a Ctx<'a>,
     bucket: &'a SymbolBucket,
     owned: &'a OwnedTiles,
-    tile_mode: bool,
+    tiled: bool,
     /// `symbol-z-order: viewport-y`: the bucket's instances in placement order, sorted once.
     viewport_y: Option<std::cell::OnceCell<Vec<usize>>>,
     text_optional: bool,
@@ -555,7 +556,7 @@ struct BucketPlacer<'a> {
     proj: TileProjection,
     text_params: BoxParams,
     icon_params: BoxParams,
-    /// `getAvoidEdges`: in tile mode, `symbol-placement: line` labels and `symbol-avoid-edges` stay inside the tile.
+    /// `getAvoidEdges`: in a tile view, `symbol-placement: line` labels and `symbol-avoid-edges` stay inside the tile.
     avoid_edges: Option<[f64; 4]>,
     has_variable_anchors: bool,
 }
@@ -568,7 +569,7 @@ impl<'a> BucketPlacer<'a> {
         bucket: &'a SymbolBucket,
         padding: f64,
         owned: &'a OwnedTiles,
-        tile_mode: bool,
+        tiled: bool,
     ) -> Self {
         let layer = lb.layer;
         let tile = bucket.tile;
@@ -591,13 +592,13 @@ impl<'a> BucketPlacer<'a> {
         };
         // Not `line-center` (Native's `getAvoidEdges`): those are placed in the second pass and may
         // be cut at the border.
-        let avoid_edges = (tile_mode && (res.placement == "line" || lay("symbol-avoid-edges").truthy()))
+        let avoid_edges = (tiled && (res.placement == "line" || lay("symbol-avoid-edges").truthy()))
             .then(|| TileState::new(ctx.transform, padding).borders);
         BucketPlacer {
             ctx,
             bucket,
             owned,
-            tile_mode,
+            tiled,
             viewport_y: (res.z_order == "viewport-y").then(std::cell::OnceCell::new),
             text_optional,
             icon_optional,
@@ -633,9 +634,9 @@ impl<'a> BucketPlacer<'a> {
         sorted.into_iter().flatten().copied().chain(range)
     }
 
-    /// Tile mode: an anchor in the buffer of this tile whose own tile is placed too.
+    /// A tile view: an anchor in the buffer of this tile whose own tile is placed too.
     fn skipped(&self, i: usize) -> bool {
-        if !self.tile_mode {
+        if !self.tiled {
             return false;
         }
         let a = self.bucket.instances[i].anchor;
@@ -722,7 +723,7 @@ impl<'a> BucketPlacer<'a> {
         (bx, placeable)
     }
 
-    /// `canPlaceAtVariableAnchor`: in tile mode, a label crosses the tile border only at its first
+    /// `canPlaceAtVariableAnchor`: in a tile view, a label crosses the tile border only at its first
     /// anchor, if it does without the anchor's shift too, in the first pass.
     fn can_place_at(&self, ts: Option<&TileState>, b: &CollisionBox, first: bool, shift: P) -> bool {
         let Some(ts) = ts else { return true };

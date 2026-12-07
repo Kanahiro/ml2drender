@@ -51,24 +51,6 @@ pub struct Resource {
     pub url: String,
 }
 
-/// How symbols are laid out and placed (MapLibre Native's `MapMode`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum MapMode {
-    /// One self-contained image: labels are placed for the view alone (and the source tiles
-    /// around it, which a `margin` brings in).
-    #[default]
-    Static,
-    /// The view is one tile of a grid of equal, unrotated views rendered independently (like
-    /// Native's `MapMode::Tile`): point labels are not cut by its border. Point labels crossing a
-    /// tile border are placed first, from the source tiles' buffers, the same way in both tiles;
-    /// `symbol-placement: line` labels and `symbol-avoid-edges` labels stay inside the tile, and
-    /// `line-center` labels are placed after them and may be cut, as in Native. Needs no `margin`, so a tile
-    /// needs only the source tiles under it, as long as their buffers hold the point labels
-    /// reaching into it. With a margin, those labels come from the neighbor tiles instead, and
-    /// the tile is the same as without when the buffers hold them.
-    Tile,
-}
-
 /// What to render: a Web Mercator camera plus output size.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct View {
@@ -84,10 +66,20 @@ pub struct View {
     pub pixel_ratio: f64,
     /// CSS pixels rendered around the view before cropping to the requested output size.
     pub margin: u32,
+    /// The view is one tile of a grid of equal, unrotated views rendered independently (set by
+    /// [`View::tile`]): labels are placed so that the tiles join, like MapLibre Native's
+    /// `MapMode::Tile`. Point labels crossing a tile border are placed first, from the source
+    /// tiles' buffers, the same way in both tiles; `symbol-placement: line` labels and
+    /// `symbol-avoid-edges` labels stay inside the tile, and `line-center` labels may be cut, as in
+    /// Native. Needs no `margin`, so a tile needs only the source tiles under it, as long as their
+    /// buffers hold the point labels reaching into it; with a margin, those labels come from the
+    /// neighbor tiles instead, and the tile is the same as without when the buffers hold them.
+    /// Otherwise labels are placed for the view alone, as GL JS does.
+    pub tiled: bool,
 }
 
 impl View {
-    /// The XYZ tile `z/x/y` rendered as a `tile_size`-pixel square image.
+    /// The XYZ tile `z/x/y` rendered as a `tile_size`-pixel square image (`tiled`).
     pub fn tile(z: u8, x: u32, y: u32, tile_size: u32) -> Self {
         let n = (1u64 << z) as f64;
         let lng = (x as f64 + 0.5) / n * 360.0 - 180.0;
@@ -100,6 +92,7 @@ impl View {
             height: tile_size,
             pixel_ratio: 1.0,
             margin: 0,
+            tiled: true,
         }
     }
 }
@@ -144,7 +137,7 @@ struct Source {
     tiles: HashMap<TileId, Option<TileData>>,
     /// GeoJSON tiles and overzoom slices shared by glyph discovery and all style layers.
     /// Include the data tile so fallback parents cannot share the wrong slice, and whether the
-    /// slice keeps a whole tile of buffer for points (`MapMode::Tile`).
+    /// slice keeps a whole tile of buffer for points (a tile view, see `View::tiled`).
     vector_layers: std::cell::RefCell<HashMap<(TileId, TileId, bool), Rc<Vec<mvt::Layer>>>>,
     /// Layer buckets by (data tile, canonical tile, overscaled zoom), kept across views.
     buckets: std::cell::RefCell<HashMap<(TileId, TileId, u8), Rc<render::TileBuckets>>>,
@@ -262,8 +255,6 @@ pub struct Renderer {
     keep_buckets: bool,
     /// Set by `set_export_source`: the source `needs` and `export_tile` are about.
     export: Option<String>,
-    /// See `set_map_mode`.
-    map_mode: MapMode,
 }
 
 fn tilejson_from(json: &J, overrides: &J) -> TileJson {
@@ -500,7 +491,6 @@ impl Renderer {
             projected: None,
             keep_buckets: true,
             export: None,
-            map_mode: MapMode::Static,
         };
         r.set_max_zoom(22.0);
         Ok(r)
@@ -523,8 +513,13 @@ impl Renderer {
     /// to `MAX_CACHED_TILES` per source), so one renderer can draw many views of its style.
     /// Call `needs()` again afterwards. A new pixel ratio refetches the sprite.
     pub fn set_view(&mut self, view: View) {
+        let tiled = self.tiled();
         self.projected = None;
         if view == self.view {
+            if view.tiled != tiled {
+                // Tiles keep more points (see `tile_layers`), whose text may need more glyphs.
+                *self.glyph_dependencies.get_mut() = None;
+            }
             return;
         }
         if view.pixel_ratio != self.view.pixel_ratio && !self.sprite.is_null() {
@@ -548,21 +543,6 @@ impl Renderer {
         self.keep_buckets = keep;
     }
 
-    /// Lays out and places symbols as `mode` describes (`MapMode::Static` by default).
-    pub fn set_map_mode(&mut self, mode: MapMode) {
-        if mode == self.map_mode {
-            return;
-        }
-        self.map_mode = mode;
-        // Free the overzoom slices and symbol buckets of the previous mode (their keys include
-        // it); the glyphs needed change with the points the slices keep.
-        for src in self.sources.values_mut() {
-            src.vector_layers.get_mut().clear();
-            src.buckets.get_mut().clear();
-        }
-        *self.glyph_dependencies.get_mut() = None;
-    }
-
     pub fn set_ticket(&mut self, ticket: u64) {
         self.clock = ticket;
     }
@@ -575,6 +555,7 @@ impl Renderer {
         if self.projected.as_ref().is_some_and(|(v, _)| v == view) {
             return Ok(());
         }
+        let tiled = self.tiled();
         let (warp, mercator) = reproject::Warp::new(view)?;
         if let Some(mercator) = mercator {
             self.set_view(mercator);
@@ -582,7 +563,15 @@ impl Renderer {
         // The Mercator picture's resolution; vertices are drawn at the output's (`reprojected`).
         self.transform.pixel_ratio = warp.picture_ratio;
         self.projected = Some((view.clone(), Rc::new(warp)));
+        if view.tiled != tiled {
+            *self.glyph_dependencies.get_mut() = None;
+        }
         Ok(())
+    }
+
+    /// Whether the view is a tile of a grid (`View::tiled`, `ProjectedView::tiled`).
+    fn tiled(&self) -> bool {
+        self.projected.as_ref().map_or(self.view.tiled, |(v, _)| v.tiled)
     }
 
     /// With a source, `needs()` asks for the data (only) that `export_tile` takes from it; with
@@ -1090,8 +1079,8 @@ impl Renderer {
     }
 
     fn tile_layers(&self, src: &Source) -> Vec<(RenderTile, Option<Rc<Vec<mvt::Layer>>>, Rc<render::TileBuckets>)> {
-        // Tile mode slices overzoomed tiles with a whole tile of buffer for points.
-        let points = self.map_mode == MapMode::Tile;
+        // A tile view slices overzoomed tiles with a whole tile of buffer for points.
+        let points = self.tiled();
         self.resolve(src)
             .0
             .into_iter()
@@ -1460,15 +1449,15 @@ impl Renderer {
                 leader_of.insert(&layer.id, i);
                 continue;
             }
-            let tile_mode = self.map_mode == MapMode::Tile;
-            let builder = symbol::layout::Builder { layer, ctx, glyphs: &self.glyphs, raw, tile_mode };
+            let tiled = self.tiled();
+            let builder = symbol::layout::Builder { layer, ctx, glyphs: &self.glyphs, raw, tiled };
             let mut buckets = Vec::new();
             for (rt, tl, tile_buckets) in self.tile_layers(src) {
                 let l = self.source_layer(src, layer, tl.as_deref()).unwrap_or(&empty);
                 let tf = render::TileFeatures { tile: rt, mask: &no_mask, layer: l, buckets: Some(&tile_buckets) };
                 // The layout is camera-independent except for the world copy (in its tile) and the
                 // pixel ratio (icon scaling and the sprite); placement is redone each render.
-                let key = format!("{}\0{}\0{}\0{}", layer.layout_group, rt.wrap, t.pixel_ratio, tile_mode);
+                let key = format!("{}\0{}\0{}\0{}", layer.layout_group, rt.wrap, t.pixel_ratio, tiled);
                 buckets.push(tf.bucket_keyed(&key, || builder.build(&tf)));
             }
             leader_of.insert(&layer.id, symbol_layers.len());
@@ -1490,7 +1479,7 @@ impl Renderer {
                 symbol::placement::LayerBuckets { layer, raw, buckets, group }
             })
             .collect();
-        let placements = symbol::placement::place(ctx, &placement_input, self.map_mode == MapMode::Tile);
+        let placements = symbol::placement::place(ctx, &placement_input, self.tiled());
         (symbol_layers, leader_of, placements)
     }
 
@@ -1745,7 +1734,7 @@ mod tests {
     #[test]
     fn overzoom_slices_are_shared_but_sources_and_children_are_distinct() {
         let style = r#"{"version":8,"sources":{"a":{"type":"vector","tiles":["/a/{z}/{x}/{y}"],"maxzoom":1},"b":{"type":"vector","tiles":["/b/{z}/{x}/{y}"],"maxzoom":1}},"layers":[]}"#;
-        let view = View { width: 1024, ..View::tile(2, 1, 1, 512) };
+        let view = View { width: 1024, tiled: false, ..View::tile(2, 1, 1, 512) };
         let mut renderer = Renderer::new(style, view).unwrap();
         let parent = TileId { z: 1, x: 0, y: 0 };
         let child = TileId { z: 2, x: 1, y: 1 };
@@ -1811,8 +1800,16 @@ mod tests {
         let style = r##"{"version":8,"sources":{"p":{"type":"geojson","data":{"type":"Point","coordinates":[0,0]}}},"layers":[{"id":"bg","type":"background","paint":{"background-color":"rgba(32,64,128,0.5)"}},{"id":"point","type":"circle","source":"p","paint":{"circle-radius":10,"circle-color":"rgba(255,0,0,0.5)"}}]}"##;
         for pixel_ratio in [1.0, 1.5, 2.0] {
             for margin in [0, 8] {
-                let view =
-                    View { center: [0.0, 0.0], zoom: 1.0, bearing: 0.0, width: 63, height: 47, pixel_ratio, margin };
+                let view = View {
+                    center: [0.0, 0.0],
+                    zoom: 1.0,
+                    bearing: 0.0,
+                    width: 63,
+                    height: 47,
+                    pixel_ratio,
+                    margin,
+                    tiled: false,
+                };
                 let mut renderer = Renderer::new(style, view).unwrap();
                 let rgba = renderer.render().unwrap();
                 let (width, height) = (
@@ -1936,7 +1933,16 @@ mod tests {
         let style = r##"{"version":8,"sources":{},"layers":[{"id":"bg","type":"background","paint":{"background-color":"#ff0000"}}]}"##;
         let mut r = Renderer::new(
             style,
-            View { center: [0.0, 0.0], zoom: 0.0, bearing: 0.0, width: 4, height: 4, pixel_ratio: 1.0, margin: 0 },
+            View {
+                center: [0.0, 0.0],
+                zoom: 0.0,
+                bearing: 0.0,
+                width: 4,
+                height: 4,
+                pixel_ratio: 1.0,
+                margin: 0,
+                tiled: false,
+            },
         )
         .unwrap();
         assert!(r.needs().is_empty());
@@ -2027,7 +2033,7 @@ mod tests {
     }
 
     #[test]
-    fn tile_mode_labels_match_across_tile_borders() {
+    fn tile_view_labels_match_across_tile_borders() {
         // Overlapping icons around the border of the z2 tiles 1/1 and 2/1 (and lines with
         // icons along them across it); the GeoJSON tiles' buffer holds them all.
         let mut features = Vec::new();
@@ -2045,9 +2051,8 @@ mod tests {
         ]})
         .to_string();
         let png = encode_png(&[0, 0, 0, 255].repeat(64), 8, 8).unwrap();
-        let render = |mode: MapMode, x: u32| {
-            let mut r = Renderer::new(&style, View::tile(2, x, 1, 512)).unwrap();
-            r.set_map_mode(mode);
+        let render = |tiled: bool, x: u32| {
+            let mut r = Renderer::new(&style, View { tiled, ..View::tile(2, x, 1, 512) }).unwrap();
             for need in r.needs() {
                 let json = r#"{"marker":{"x":0,"y":0,"width":8,"height":8,"pixelRatio":1}}"#;
                 r.provide(&need.url, Some(if need.url.ends_with(".json") { json.as_bytes() } else { &png }));
@@ -2057,22 +2062,22 @@ mod tests {
         };
         // Rows where the left tile's last column and the right tile's first column disagree,
         // and rows where a label crosses the border.
-        let seam = |mode: MapMode| {
-            let (left, right) = (render(mode, 1), render(mode, 2));
+        let seam = |tiled: bool| {
+            let (left, right) = (render(tiled, 1), render(tiled, 2));
             let row = |rgba: &[u8], y: usize, x: usize| rgba[(y * 512 + x) * 4 + 3] > 0;
             let broken = (0..512).filter(|&y| row(&left, y, 511) != row(&right, y, 0)).count();
             let crossing = (0..512).filter(|&y| row(&left, y, 511) && row(&right, y, 0)).count();
             (broken, crossing)
         };
-        let (broken, crossing) = seam(MapMode::Tile);
+        let (broken, crossing) = seam(true);
         assert_eq!(broken, 0);
         assert!(crossing > 0);
-        // Placed for the view alone, labels are cut at its border.
-        assert!(seam(MapMode::Static).0 > 0);
+        // Placed for the view alone (a camera, not a tile), labels are cut at its border.
+        assert!(seam(false).0 > 0);
     }
 
     #[test]
-    fn tile_mode_margin_changes_nothing() {
+    fn tile_view_margin_changes_nothing() {
         // Overlapping icons of two layers (one with sort keys) around a block of z12 tiles. A tile
         // drawn with its neighbors (a margin) places its labels from them; alone, from its buffer.
         let mut seed = 11u64;
@@ -2099,7 +2104,6 @@ mod tests {
         let png = encode_png(&[0, 0, 0, 255].repeat(64), 8, 8).unwrap();
         let render = |view: View| {
             let mut r = Renderer::new(&style, view).unwrap();
-            r.set_map_mode(MapMode::Tile);
             for need in r.needs() {
                 let json = r#"{"marker":{"x":0,"y":0,"width":8,"height":8,"pixelRatio":1}}"#;
                 r.provide(&need.url, Some(if need.url.ends_with(".json") { json.as_bytes() } else { &png }));
@@ -2117,7 +2121,7 @@ mod tests {
     }
 
     #[test]
-    fn tile_mode_line_center_labels_may_cross_the_border() {
+    fn tile_view_line_center_labels_may_cross_the_border() {
         // An icon at the center of a line across the border of the z2 tiles 1/1 and 2/1 (0°).
         // Native keeps `line` labels inside the tile, not `line-center` ones: the icon is drawn,
         // cut at the border, in both tiles.
@@ -2129,7 +2133,6 @@ mod tests {
         let png = encode_png(&[0, 0, 0, 255].repeat(64), 8, 8).unwrap();
         for x in [1, 2] {
             let mut r = Renderer::new(&style, View::tile(2, x, 1, 512)).unwrap();
-            r.set_map_mode(MapMode::Tile);
             for need in r.needs() {
                 let json = r#"{"marker":{"x":0,"y":0,"width":8,"height":8,"pixelRatio":1}}"#;
                 r.provide(&need.url, Some(if need.url.ends_with(".json") { json.as_bytes() } else { &png }));
@@ -2141,9 +2144,10 @@ mod tests {
     }
 
     #[test]
-    fn reused_renderer_matches_fresh_renders_across_map_modes() {
-        // Overlapping icons over z1 vector tiles drawn at z3: overzoom slices keep more points
-        // in tile mode, and the symbol buckets keep the anchors in the buffer.
+    fn reused_renderer_matches_fresh_renders_of_tiles_and_cameras() {
+        // Overlapping icons over z1 vector tiles drawn at z3, as tiles and as the same cameras:
+        // overzoom slices keep more points for tiles, and their symbol buckets keep the anchors
+        // in the buffer.
         let style = r#"{"version":8,"sprite":"/sprite","sources":{"v":{"type":"vector","tiles":["/{z}/{x}/{y}"],"maxzoom":1}},"layers":[{"id":"s","type":"symbol","source":"v","source-layer":"pts","layout":{"icon-image":"marker","icon-size":8}}]}"#;
         let png = encode_png(&[0, 0, 0, 255].repeat(64), 8, 8).unwrap();
         let points: Vec<Vec<[i32; 2]>> = (0..160).map(|i| vec![[(i * 37) % 4096, (i * 53 * 7) % 4096]]).collect();
@@ -2167,25 +2171,20 @@ mod tests {
             assert!(r.needs().is_empty());
             r.render().unwrap()
         };
-        let fresh = |mode: MapMode, view: View| {
-            let mut r = Renderer::new(style, view).unwrap();
-            r.set_map_mode(mode);
-            render(&mut r)
-        };
+        let fresh = |view: View| render(&mut Renderer::new(style, view).unwrap());
+        let camera = |view: View| View { tiled: false, ..view };
         let (a, b) = (View::tile(3, 1, 1, 512), View::tile(3, 2, 1, 512));
-        let mut shared = Renderer::new(style, a).unwrap();
-        let static_a = render(&mut shared);
-        assert_eq!(static_a, fresh(MapMode::Static, a));
-        shared.set_map_mode(MapMode::Tile);
+        let mut shared = Renderer::new(style, camera(a)).unwrap();
+        let camera_a = render(&mut shared);
+        assert_eq!(camera_a, fresh(camera(a)));
         for view in [a, b] {
             shared.set_view(view);
-            assert_eq!(render(&mut shared), fresh(MapMode::Tile, view), "{view:?}");
+            assert_eq!(render(&mut shared), fresh(view), "{view:?}");
         }
         shared.set_view(a);
-        let tile_a = render(&mut shared);
-        assert_ne!(tile_a, static_a, "the modes place the labels differently");
-        shared.set_map_mode(MapMode::Static);
-        assert_eq!(render(&mut shared), static_a);
+        assert_ne!(render(&mut shared), camera_a, "tiles and cameras place the labels differently");
+        shared.set_view(camera(a));
+        assert_eq!(render(&mut shared), camera_a);
     }
 
     #[test]
@@ -2295,6 +2294,7 @@ mod tests {
             height: 512,
             pixel_ratio: 1.0,
             margin: 0,
+            tiled: false,
         };
         let near = |p: [i32; 2], lng: f64, lat: f64| {
             (p[0] as f64 - 409.6 * lng).abs() < 2.0 && (p[1] as f64 - 409.6 * (10.0 - lat)).abs() < 2.0
@@ -2396,6 +2396,7 @@ mod tests {
             height: 100,
             pixel_ratio: 1.0,
             margin: 0,
+            tiled: false,
         };
         let style = r#"{"version":8,"sources":{
             "r":{"type":"raster","tiles":["r/{z}/{x}/{y}"],"tileSize":256},
@@ -2469,6 +2470,7 @@ mod tests {
             height: 512,
             pixel_ratio: 1.0,
             margin: 0,
+            tiled: false,
         };
         let mut renderer = Renderer::new(&style, View::tile(0, 0, 0, 512)).unwrap();
         renderer.set_projected_view(&view).unwrap();
@@ -2526,6 +2528,7 @@ mod tests {
             height: 512,
             pixel_ratio: 1.0,
             margin: 0,
+            tiled: false,
         };
         let mut renderer = Renderer::new(style, View::tile(0, 0, 0, 512)).unwrap();
         renderer.set_projected_view(&view).unwrap();
@@ -2582,8 +2585,16 @@ mod tests {
         // Zoom 1 on 256 px: 128 px of 2πR / 1024 m around the origin.
         let h = 128.0 * 2.0 * std::f64::consts::PI * 6378137.0 / 1024.0;
         let different = |bearing: f64, projected_bearing: f64| {
-            let camera =
-                View { center: [0.0, 0.0], zoom: 1.0, bearing, width: 256, height: 256, pixel_ratio: 1.0, margin: 0 };
+            let camera = View {
+                center: [0.0, 0.0],
+                zoom: 1.0,
+                bearing,
+                width: 256,
+                height: 256,
+                pixel_ratio: 1.0,
+                margin: 0,
+                tiled: false,
+            };
             let expected = render(&mut Renderer::new(style, camera).unwrap());
             let mut r = Renderer::new(style, View::tile(0, 0, 0, 512)).unwrap();
             let view = reproject::ProjectedView {
@@ -2594,6 +2605,7 @@ mod tests {
                 height: 256,
                 pixel_ratio: 1.0,
                 margin: 0,
+                tiled: false,
             };
             r.set_projected_view(&view).unwrap();
             let actual = render(&mut r);
@@ -2645,6 +2657,7 @@ mod tests {
                 height: 100,
                 pixel_ratio: 1.0,
                 margin,
+                tiled: false,
             };
             let rgba = render(&mut r, Some(&ll));
             assert_eq!(rgba.len(), 100 * 100 * 4);
@@ -2681,6 +2694,7 @@ mod tests {
             height: 10,
             pixel_ratio: 1.0,
             margin: 0,
+            tiled: false,
         };
         assert_eq!(render(&mut r, Some(&pole)), vec![0; 10 * 10 * 4]);
         let edge = reproject::ProjectedView {
@@ -2691,6 +2705,7 @@ mod tests {
             height: 10,
             pixel_ratio: 1.0,
             margin: 0,
+            tiled: false,
         };
         let rgba = render(&mut r, Some(&edge));
         assert_eq!((at(&rgba, 10, 5.5, 1.5)[3], at(&rgba, 10, 5.5, 8.5)), (0, white));
@@ -2713,6 +2728,7 @@ mod tests {
             height: 500,
             pixel_ratio: 2.0,
             margin: 0,
+            tiled: false,
         };
         let rgba = render(&mut r, Some(&p));
         let (w, h) = (800, 1000);
@@ -2753,6 +2769,7 @@ mod tests {
             height: 128,
             pixel_ratio: 1.0,
             margin: 0,
+            tiled: false,
         };
         let mut renderer = Renderer::new(style, View::tile(0, 0, 0, 512)).unwrap();
         renderer.set_projected_view(&view).unwrap();
@@ -2794,6 +2811,7 @@ mod tests {
             height: 64,
             pixel_ratio: 1.0,
             margin: 0,
+            tiled: false,
         };
         let mut renderer = Renderer::new(style, View::tile(0, 0, 0, 512)).unwrap();
         renderer.set_projected_view(&view).unwrap();
@@ -2826,6 +2844,7 @@ mod tests {
             height: 256,
             pixel_ratio: 1.0,
             margin: 0,
+            tiled: false,
         };
         let (rgba, renderer) = render(style, &geos);
         // Buckets split for projected views are cached apart from Mercator ones.
@@ -2880,6 +2899,7 @@ mod tests {
             height: 256,
             pixel_ratio: 2.0,
             margin: 0,
+            tiled: false,
         };
         let (rgba, renderer) = render(style, &jgd);
         let tiles = renderer.resolve(&renderer.sources["g"]).0.len();
@@ -2904,6 +2924,7 @@ mod tests {
                 height: 120,
                 pixel_ratio: 1.0,
                 margin: 0,
+                tiled: false,
             };
             let mut r = Renderer::new(&style, View::tile(0, 0, 0, 512)).unwrap();
             r.set_projected_view(&view).unwrap();
@@ -2935,6 +2956,7 @@ mod tests {
             height: 32,
             pixel_ratio: 1.0,
             margin: 0,
+            tiled: false,
         };
         let mut r = Renderer::new(style, View::tile(0, 0, 0, 512)).unwrap();
         r.set_projected_view(&view).unwrap();
@@ -2965,8 +2987,16 @@ mod tests {
             }
             r.render().unwrap()
         };
-        let camera =
-            View { center: [0.0, 0.0], zoom: 0.0, bearing: 0.0, width: 64, height: 64, pixel_ratio: 1.0, margin: 0 };
+        let camera = View {
+            center: [0.0, 0.0],
+            zoom: 0.0,
+            bearing: 0.0,
+            width: 64,
+            height: 64,
+            pixel_ratio: 1.0,
+            margin: 0,
+            tiled: false,
+        };
         let expected = render(&mut Renderer::new(style, camera).unwrap());
         let h = 32.0 * 2.0 * std::f64::consts::PI * 6378137.0 / 512.0;
         let mut r = Renderer::new(style, View::tile(0, 0, 0, 512)).unwrap();
@@ -2978,6 +3008,7 @@ mod tests {
             height: 64,
             pixel_ratio: 1.0,
             margin: 0,
+            tiled: false,
         })
         .unwrap();
         let actual = render(&mut r);
@@ -3004,8 +3035,16 @@ mod tests {
             }
             r.render().unwrap()
         };
-        let camera =
-            View { center: [0.0, 0.0], zoom: 0.0, bearing: 0.0, width: 512, height: 512, pixel_ratio: 1.0, margin: 0 };
+        let camera = View {
+            center: [0.0, 0.0],
+            zoom: 0.0,
+            bearing: 0.0,
+            width: 512,
+            height: 512,
+            pixel_ratio: 1.0,
+            margin: 0,
+            tiled: false,
+        };
         let expected = render(&mut Renderer::new(style, camera).unwrap());
         let h = std::f64::consts::PI * 6378137.0;
         let mut r = Renderer::new(style, View::tile(0, 0, 0, 512)).unwrap();
@@ -3017,6 +3056,7 @@ mod tests {
             height: 512,
             pixel_ratio: 1.0,
             margin: 0,
+            tiled: false,
         })
         .unwrap();
         let actual = render(&mut r);
@@ -3046,6 +3086,7 @@ mod tests {
             height: 256,
             pixel_ratio: 2.0,
             margin: 0,
+            tiled: false,
         };
         let mut r = Renderer::new(style, View::tile(0, 0, 0, 512)).unwrap();
         r.set_projected_view(&view).unwrap();
@@ -3076,6 +3117,7 @@ mod tests {
             height: h as u32,
             pixel_ratio: 1.0,
             margin: 0,
+            tiled: false,
         };
         let mut r = Renderer::new(style, View::tile(0, 0, 0, 512)).unwrap();
         r.set_projected_view(&view).unwrap();
@@ -3111,6 +3153,7 @@ mod tests {
             height: n as u32,
             pixel_ratio: 1.0,
             margin: 0,
+            tiled: false,
         };
         let mut r = Renderer::new(style, View::tile(0, 0, 0, 512)).unwrap();
         r.set_projected_view(&view).unwrap();
@@ -3142,6 +3185,7 @@ mod tests {
             height: 64,
             pixel_ratio: 1.0,
             margin: 0,
+            tiled: false,
         };
         let mut r = Renderer::new(style, View::tile(0, 0, 0, 512)).unwrap();
         r.set_projected_view(&view).unwrap();
@@ -3165,6 +3209,7 @@ mod tests {
             height: 256,
             pixel_ratio: 1.0,
             margin: 0,
+            tiled: false,
         };
         let render_view = |style: &str, view: &reproject::ProjectedView| -> Vec<u8> {
             let mut renderer = Renderer::new(style, View::tile(0, 0, 0, 512)).unwrap();

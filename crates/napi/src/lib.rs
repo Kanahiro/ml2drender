@@ -31,6 +31,7 @@ impl From<View> for ml2drender::View {
             height: v.height,
             pixel_ratio: v.pixel_ratio,
             margin: v.margin,
+            tiled: false,
         }
     }
 }
@@ -146,17 +147,6 @@ impl Renderer {
     #[napi]
     pub fn set_keep_buckets(&self, keep: bool) -> Result<()> {
         with(&self.inner, |r| r.set_keep_buckets(keep))
-    }
-
-    /// `"static"` or `"tile"` (see `MapMode`).
-    #[napi]
-    pub fn set_map_mode(&self, mode: String) -> Result<()> {
-        let mode = match mode.as_str() {
-            "static" => ml2drender::MapMode::Static,
-            "tile" => ml2drender::MapMode::Tile,
-            _ => return Err(Error::from_reason("mapMode must be 'static' or 'tile'")),
-        };
-        with(&self.inner, |r| r.set_map_mode(mode))
     }
 
     /// URLs of the resources still needed before `render`.

@@ -26,7 +26,12 @@ class View:
     ) -> None: ...
     @staticmethod
     def tile(z: int, x: int, y: int, tile_size: int = 256) -> View:
-        """The XYZ tile ``z/x/y`` of the Web Mercator grid, ``tile_size`` CSS pixels square."""
+        """The XYZ tile ``z/x/y`` of the Web Mercator grid, ``tile_size`` CSS pixels square.
+
+        Its labels are placed so that tiles rendered separately join (like MapLibre Native's tile
+        mode): point labels crossing a tile border are placed first, from the vector tiles' buffers,
+        the same way in both tiles, so no ``margin`` is needed.
+        """
     @property
     def pixels(self) -> tuple[int, int]:
         """Output width and height in pixels."""
@@ -60,8 +65,6 @@ class Renderer:
     """
 
     def __init__(self, style: str) -> None: ...
-    def set_map_mode(self, mode: str) -> None:
-        """Lay out and place labels as ``mode`` says: ``"static"`` or ``"tile"``. Raises ``ValueError`` otherwise."""
     def set_view(self, view: View) -> None:
         """Point the renderer at a camera, keeping the resources and tiles it has."""
     def set_projected_view(self, projjson: str, view: ProjectedBox) -> None:

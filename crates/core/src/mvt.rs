@@ -294,7 +294,7 @@ fn inflate_gzip(data: &[u8]) -> Option<Vec<u8>> {
 /// maxzoom is cut out of the parent tile, rescaled to the same extent and clipped with a buffer.
 /// The buckets read these float coordinates (not the re-encoded MVT, which only feeds queries),
 /// so they are rounded as `loadGeometry` does, at EXTENT to keep the precision of that rounding.
-/// With `points` (`MapMode::Tile`), points keep a buffer of a whole tile: point labels reaching
+/// With `points` (a tile view, see `View::tiled`), points keep a buffer of a whole tile: point labels reaching
 /// into the tile from its neighbors are placed from it.
 pub fn slice_layer(layer: &Layer, parent: crate::tile::TileId, target: crate::tile::TileId, points: bool) -> Layer {
     const EXTENT: f64 = 8192.0;

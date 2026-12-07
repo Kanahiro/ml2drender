@@ -64,9 +64,10 @@ pub unsafe extern "C" fn renderer_new(
     height: u32,
     pixel_ratio: f64,
     margin: u32,
+    tiled: u32,
 ) -> *mut Renderer {
     let style = String::from_utf8_lossy(unsafe { bytes(style_ptr, style_len) });
-    let view = View { center: [lng, lat], zoom, bearing, width, height, pixel_ratio, margin };
+    let view = View { center: [lng, lat], zoom, bearing, width, height, pixel_ratio, margin, tiled: tiled != 0 };
     match Renderer::new(&style, view) {
         Ok(r) => Box::into_raw(Box::new(r)),
         Err(e) => {
@@ -76,7 +77,8 @@ pub unsafe extern "C" fn renderer_new(
     }
 }
 
-/// Moves the camera of a live renderer, keeping its fetched and decoded resources.
+/// Moves the camera of a live renderer, keeping its fetched and decoded resources. `tiled != 0`:
+/// the view is a tile of a grid (`View::tiled`).
 ///
 /// # Safety
 /// `r` must be a live handle from `renderer_new`.
@@ -91,8 +93,10 @@ pub unsafe extern "C" fn renderer_set_view(
     height: u32,
     pixel_ratio: f64,
     margin: u32,
+    tiled: u32,
 ) {
-    unsafe { &mut *r }.set_view(View { center: [lng, lat], zoom, bearing, width, height, pixel_ratio, margin });
+    let view = View { center: [lng, lat], zoom, bearing, width, height, pixel_ratio, margin, tiled: tiled != 0 };
+    unsafe { &mut *r }.set_view(view);
 }
 
 /// Renders a box of a projected CRS instead of a Mercator camera (see
@@ -114,10 +118,11 @@ pub unsafe extern "C" fn renderer_set_projected_view(
     height: u32,
     pixel_ratio: f64,
     margin: u32,
+    tiled: u32,
 ) -> u32 {
     let projjson = String::from_utf8_lossy(unsafe { bytes(projjson_ptr, projjson_len) }).into_owned();
-    let view =
-        ProjectedView { projjson, bbox: [min_x, min_y, max_x, max_y], bearing, width, height, pixel_ratio, margin };
+    let bbox = [min_x, min_y, max_x, max_y];
+    let view = ProjectedView { projjson, bbox, bearing, width, height, pixel_ratio, margin, tiled: tiled != 0 };
     match unsafe { &mut *r }.set_projected_view(&view) {
         Ok(()) => 1,
         Err(e) => {
@@ -134,25 +139,6 @@ pub unsafe extern "C" fn renderer_set_projected_view(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn renderer_set_keep_buckets(r: *mut Renderer, keep: u32) {
     unsafe { &mut *r }.set_keep_buckets(keep != 0);
-}
-
-/// See `Renderer::set_map_mode`: 0 `Static`, 1 `Tile`. Returns 1, or 0 with an error message in
-/// the output buffer for another `mode` (the renderer is left as it was).
-///
-/// # Safety
-/// `r` must be a live handle from `renderer_new`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn renderer_set_map_mode(r: *mut Renderer, mode: u32) -> u32 {
-    let mode = match mode {
-        0 => ml2drender::MapMode::Static,
-        1 => ml2drender::MapMode::Tile,
-        _ => {
-            set_out(format!("unknown map mode {mode}").into_bytes());
-            return 0;
-        }
-    };
-    unsafe { &mut *r }.set_map_mode(mode);
-    1
 }
 
 /// Tiles needed or provided from now on are kept for render `ticket` (see

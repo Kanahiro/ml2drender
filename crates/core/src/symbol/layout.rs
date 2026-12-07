@@ -413,9 +413,9 @@ pub struct Builder<'a> {
     pub ctx: &'a Ctx<'a>,
     pub glyphs: &'a Glyphs,
     pub raw: &'a serde_json::Value,
-    /// `MapMode::Tile`: keep anchors in the tile's buffer (the view is one tile of a grid, and
+    /// A tile view (`View::tiled`): keep anchors in the tile's buffer (the view is one tile of a grid, and
     /// labels crossing its border are placed from the buffer the same way in both tiles).
-    pub tile_mode: bool,
+    pub tiled: bool,
 }
 
 impl Builder<'_> {
@@ -498,11 +498,7 @@ impl Builder<'_> {
         let sort_prop = res.sort_by_key.then_some("symbol-sort-key");
         let mut features = Vec::new();
         for f in self.ctx.bucket_features(self.layer, tf, None) {
-            if point
-                && !self.tile_mode
-                && f.ty == GeomType::Point
-                && f.geometry.iter().flatten().all(|p| is_outside(*p))
-            {
+            if point && !self.tiled && f.ty == GeomType::Point && f.geometry.iter().flatten().all(|p| is_outside(*p)) {
                 continue;
             }
             let FeatureText { text, font_stack } = feature_text(self.layer, self.ctx, &tile, self.raw, &f);
@@ -755,7 +751,7 @@ impl Builder<'_> {
             variable: &variable,
         };
         let add = |bucket: &mut SymbolBucket, line: &[P], anchor: Anchor| {
-            if !self.tile_mode && is_outside([anchor.x, anchor.y]) {
+            if !self.tiled && is_outside([anchor.x, anchor.y]) {
                 return;
             }
             self.add_symbol(bucket, feature, anchor, line, &ctx);

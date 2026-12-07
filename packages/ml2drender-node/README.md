@@ -46,7 +46,6 @@ The renderer fetches TileJSON, GeoJSON, sprites, tiles and glyph ranges with the
 | Option | Default | Description |
 |---|---|---|
 | `loadResource` | HTTP `fetch` | `(url: string) => Promise<Uint8Array \| null>`, for authentication, caching or non-HTTP sources. Return `null` only for a missing resource; reject for other failures. Loads within a stage run concurrently. Fetched bytes are not cached: cache in your loader if needed. |
-| `mapMode` | `'static'` | How labels are placed, like MapLibre Native's map modes. `'static'` places them for the image alone, so a label is cut at the image border unless `margin` brings in the area around it. `'tile'` treats each image as one tile of a grid of unrotated images rendered independently: point labels are not cut by a tile border. Point labels crossing a border are placed first, from the vector tiles' buffers, the same way in both tiles; `symbol-placement: line` labels and `symbol-avoid-edges` labels stay inside the tile, and `line-center` labels may be cut at the border (as in MapLibre Native). Render tiles with no `margin`: each then needs only the vector tiles under it, as long as their buffers hold the point labels reaching into it (Planetiler's OpenMapTiles profile keeps 64–256 px for POIs and places). Throws a `RangeError` for another value. |
 
 ### `renderer.renderView(view)`
 
@@ -77,7 +76,7 @@ const utm = renderer.projected({
 
 // a box in CRS units
 await utm.render({ bbox: [300_000, 3_900_000, 500_000, 4_100_000], size: 512, pixelRatio: 1, margin: 0 });
-// a tile of the CRS's grid
+// a tile of the CRS's grid, with labels placed so that tiles join (like `renderTile` in @ml2drender/wasm)
 await utm.renderTile({ z: 3, x: 4, y: 2, tileSize: 256, pixelRatio: 1, margin: 0 });
 // a camera: the same view as renderView takes
 await utm.renderView({ lng: 139.767, lat: 35.681, zoom: 6, bearing: 30, width: 800, height: 600, pixelRatio: 1, margin: 0 });
