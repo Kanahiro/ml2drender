@@ -354,8 +354,9 @@ struct TileState {
 
 impl TileState {
     fn new(t: &crate::tile::Transform, padding: f64) -> TileState {
-        let [w, h] = t.viewport_size();
-        let (x, y) = (padding + (t.width - w) / 2.0, padding + (t.height - h) / 2.0);
+        let m = t.margin();
+        let (w, h) = (t.width - 2.0 * m, t.height - 2.0 * m);
+        let (x, y) = (padding + m, padding + m);
         let b = [x, y, x + w, y + h];
         let at = |dx: f64, dy: f64| [b[0] + dx, b[1] + dy, b[2] + dx, b[3] + dy];
         TileState {

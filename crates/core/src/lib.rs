@@ -2121,6 +2121,41 @@ mod tests {
     }
 
     #[test]
+    fn projected_tile_views_join_and_margin_changes_nothing() {
+        // Overlapping icons around the border of the tiles 2/1/1 and 2/2/1 of a longlat grid. A
+        // projected view's size includes its margin: the tile's border is inside it.
+        let features: Vec<_> = (0..120)
+            .map(|i| {
+                let (lng, lat) = (((i * 37) % 41) as f64 / 41.0 * 16.0 - 8.0, ((i * 53) % 97) as f64 / 97.0 * 60.0 + 5.0);
+                serde_json::json!({"type": "Feature", "properties": {}, "geometry": {"type": "Point", "coordinates": [lng, lat]}})
+            })
+            .collect();
+        let style = serde_json::json!({"version": 8, "sprite": "/sprite", "sources": {"g": {"type": "geojson", "buffer": 512, "data": {"type": "FeatureCollection", "features": features}}}, "layers": [
+            {"id": "points", "type": "symbol", "source": "g", "layout": {"icon-image": "marker", "icon-size": 3}},
+        ]})
+        .to_string();
+        let png = encode_png(&[0, 0, 0, 255].repeat(64), 8, 8).unwrap();
+        let grid = reproject::TileMatrixSet::Quad { origin: [-180.0, 180.0], extent_at_zoom0: 360.0 };
+        let render = |x: u32, margin: u32| {
+            let view = reproject::ProjectedView::tile(&test_crs::geographic(), &grid, 2, x, 1, 512).unwrap();
+            let mut r = Renderer::new(&style, View::tile(0, 0, 0, 512)).unwrap();
+            r.set_projected_view(&reproject::ProjectedView { margin, ..view }).unwrap();
+            for need in r.needs() {
+                let json = r#"{"marker":{"x":0,"y":0,"width":8,"height":8,"pixelRatio":1}}"#;
+                r.provide(&need.url, Some(if need.url.ends_with(".json") { json.as_bytes() } else { &png }));
+            }
+            assert!(r.needs().is_empty());
+            r.render().unwrap()
+        };
+        let (left, right) = (render(1, 0), render(2, 0));
+        let row = |rgba: &[u8], y: usize, x: usize| rgba[(y * 512 + x) * 4 + 3] > 0;
+        assert!((0..512).all(|y| row(&left, y, 511) == row(&right, y, 0)));
+        assert!((0..512).any(|y| row(&left, y, 511)));
+        assert!(left == render(1, 64), "tile 2/1/1");
+        assert!(right == render(2, 64), "tile 2/2/1");
+    }
+
+    #[test]
     fn tile_view_line_center_labels_may_cross_the_border() {
         // An icon at the center of a line across the border of the z2 tiles 1/1 and 2/1 (0°).
         // Native keeps `line` labels inside the tile, not `line-center` ones: the icon is drawn,
