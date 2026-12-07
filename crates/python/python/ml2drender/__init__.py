@@ -175,7 +175,8 @@ class ProjectedRenderer:
 
         The image is ``round(tile_size * pixel_ratio)`` pixels wide, and as high as the grid's tiles
         are (square in a :class:`TileMatrixSet`). ``z`` is a zoom level of the grid (an index of an
-        OGC set's ``tileMatrices``). Raises ``TypeError`` without a ``tile_matrix_set`` and
+        OGC set's ``tileMatrices``). Labels are placed so that tiles rendered separately join, as for
+        :meth:`View.tile`. Raises ``TypeError`` without a ``tile_matrix_set`` and
         ``RuntimeError`` for a grid it does not read or a tile that is not of the grid.
         """
         grid = self._grid()

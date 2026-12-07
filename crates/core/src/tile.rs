@@ -91,6 +91,15 @@ impl Transform {
         }
     }
 
+    /// CSS px drawn on each side of the requested output (`width` and `height` include them).
+    pub fn margin(&self) -> f64 {
+        match &self.warp {
+            // A projected output's size includes its margin.
+            Some(w) => w.margin as f64 / self.pixel_ratio,
+            None => (self.width - self.viewport_size[0]) / 2.0,
+        }
+    }
+
     /// Extend coverage without constraining the camera again or shifting its pixel grid.
     pub fn set_margin(&mut self, margin: u32) {
         let margin = (margin as f64 * self.pixel_ratio).round() / self.pixel_ratio;

@@ -26,7 +26,12 @@ class View:
     ) -> None: ...
     @staticmethod
     def tile(z: int, x: int, y: int, tile_size: int = 256) -> View:
-        """The XYZ tile ``z/x/y`` of the Web Mercator grid, ``tile_size`` CSS pixels square."""
+        """The XYZ tile ``z/x/y`` of the Web Mercator grid, ``tile_size`` CSS pixels square.
+
+        Its labels are placed so that tiles rendered separately join (like MapLibre Native's tile
+        mode): point labels crossing a tile border are placed first, from the vector tiles' buffers,
+        the same way in both tiles, so no ``margin`` is needed.
+        """
     @property
     def pixels(self) -> tuple[int, int]:
         """Output width and height in pixels."""

@@ -173,7 +173,8 @@ export interface ProjectedRenderer {
   render(box: ProjectedBox): Promise<RenderedImage>;
   /**
    * `render` of tile `z/x/y` of the CRS's grid, `tileSize` CSS pixels (default 256) wide and as high as the grid's
-   * tiles are (square in GL JS's grid). Zoom levels and ranges of `z`, `x` and `y` are the grid's.
+   * tiles are (square in GL JS's grid). Zoom levels and ranges of `z`, `x` and `y` are the grid's. Labels are placed
+   * so that tiles rendered separately join, as in {@link MapRenderer.renderTile}.
    */
   renderTile(tile: Tile): Promise<RenderedImage>;
   /**
@@ -249,7 +250,7 @@ interface WasmExports {
   out_len(): number;
   renderer_new(stylePtr: number, styleLen: number, ...view: ViewArgs): number;
   renderer_set_view(handle: number, ...view: ViewArgs): void;
-  renderer_set_projected_view(handle: number, projjsonPtr: number, projjsonLen: number, minX: number, minY: number, maxX: number, maxY: number, bearing: number, width: number, height: number, pixelRatio: number, margin: number): number;
+  renderer_set_projected_view(handle: number, projjsonPtr: number, projjsonLen: number, minX: number, minY: number, maxX: number, maxY: number, bearing: number, width: number, height: number, pixelRatio: number, margin: number, tiled: number): number;
   renderer_set_ticket(handle: number, ticket: number): void;
   renderer_set_keep_buckets(handle: number, keep: number): void;
   renderer_needs(handle: number): number;
@@ -268,7 +269,8 @@ interface WasmExports {
   xy_ptr(): number;
 }
 
-type ViewArgs = [lng: number, lat: number, zoom: number, bearing: number, width: number, height: number, pixelRatio: number, margin: number];
+/** `tiled`: 1 for a tile of a grid, whose labels are placed so that the tiles join (the core's `View::tiled`). */
+type ViewArgs = [lng: number, lat: number, zoom: number, bearing: number, width: number, height: number, pixelRatio: number, margin: number, tiled: number];
 
 /** A WASM renderer shared by overlapping renders; freed once retired and idle. */
 interface Core {
@@ -357,12 +359,12 @@ function discardInstance(module: WebAssembly.Module | undefined, instance: Promi
   if (instances.get(module) === instance) instances.delete(module);
 }
 
-function viewArgs(view: View): ViewArgs {
+function viewArgs(view: View, tiled = false): ViewArgs {
   const [lng, lat] = view.center;
   for (const [name, value] of Object.entries({ lng, lat, zoom: view.zoom, bearing: view.bearing ?? 0 })) {
     if (!Number.isFinite(value)) throw new RangeError(`${name} must be finite`);
   }
-  return [lng, lat, view.zoom, view.bearing ?? 0, ...sizeArgs(view), marginArg(view.margin)];
+  return [lng, lat, view.zoom, view.bearing ?? 0, ...sizeArgs(view), marginArg(view.margin), Number(tiled)];
 }
 
 /** Width and height (positive uint32 integers) and a finite, positive pixel ratio. */
@@ -422,7 +424,7 @@ function fitSize(dx: number, dy: number, size: number): [width: number, height: 
 
 /** A `ProjectedBox` of a size in CSS pixels. */
 /** A box turned around its center by `bearing` degrees (`renderView`), at `width` x `height` CSS pixels. */
-type SizedBox = Omit<ProjectedBox, 'size'> & { bearing?: number; width: number; height: number };
+type SizedBox = Omit<ProjectedBox, 'size'> & { bearing?: number; width: number; height: number; tiled?: boolean };
 
 function marginArg(value = 0): number {
   const margin = nonnegative(value, 'margin');
@@ -502,13 +504,21 @@ export class MapRenderer {
 
   /** Fetch required resources and return a new RGBA image of a Web Mercator camera. */
   async renderView(view: View): Promise<RenderedImage> {
-    const args = viewArgs(view);
-    return this.draw(view, args, (handle) => this.wasm.renderer_set_view(handle, ...args));
+    return this.drawView(view, false);
   }
 
-  /** `renderView` of an XYZ tile of the Web Mercator grid. */
+  /**
+   * `renderView` of an XYZ tile of the Web Mercator grid, with labels placed so that tiles rendered separately join
+   * (like MapLibre Native's tile mode): a point label crossing the tile's border is drawn whole in both tiles or in
+   * neither. Point labels crossing a tile border are placed first, from the vector tiles' buffers, the same way in
+   * both tiles; `symbol-placement: line` labels and `symbol-avoid-edges` labels stay inside the tile, and
+   * `line-center` labels may be cut at the border. No `margin` is needed: a tile then needs only the vector tiles
+   * under it, as long as their buffers (e.g. Planetiler's per-layer `buffer`) hold the point labels reaching into it.
+   * Labels near the border may therefore differ from `renderView` of the same area, which places them for that image
+   * alone, as GL JS does.
+   */
   async renderTile(tile: Tile): Promise<RenderedImage> {
-    return this.renderView(tileView(tile));
+    return this.drawView(tileView(tile), true);
   }
 
   /** `renderView` of a longitude/latitude box, `box.size` CSS pixels on the long side. */
@@ -538,7 +548,7 @@ export class MapRenderer {
       renderTile: async ({ tileSize = 256, pixelRatio, margin, ...zxy }) => {
         if (!Number.isInteger(tileSize) || tileSize < 1) throw new RangeError('tileSize must be a positive integer');
         const { bbox, aspect } = tile(zxy);
-        return render({ bbox, width: tileSize, height: Math.max(1, Math.round(tileSize * aspect)), pixelRatio, margin });
+        return render({ bbox, width: tileSize, height: Math.max(1, Math.round(tileSize * aspect)), pixelRatio, margin, tiled: true });
       },
       renderView: async ({ center: [lng, lat], zoom, bearing = 0, width, height, pixelRatio, margin }) => {
         if (![lng, lat, zoom, bearing].every(Number.isFinite)) throw new RangeError('center, zoom and bearing must be finite');
@@ -614,11 +624,18 @@ export class MapRenderer {
     const bearing = view.bearing ?? 0;
     if (![...view.bbox, bearing].every(Number.isFinite)) throw new RangeError('bbox and bearing must be finite');
     // The initial camera is replaced before the first `needs`.
-    return [[0, 0, 0, 0, ...size, 0], (handle) => {
+    const tiled = Number(view.tiled ?? false);
+    return [[0, 0, 0, 0, ...size, 0, tiled], (handle) => {
       const ok = this.withBytes(projjson, (ptr, len) =>
-        this.wasm.renderer_set_projected_view(handle, ptr, len, ...view.bbox, bearing, ...size, margin));
+        this.wasm.renderer_set_projected_view(handle, ptr, len, ...view.bbox, bearing, ...size, margin, tiled));
       if (!ok) throw new Error(decoder.decode(this.output()));
     }];
+  }
+
+  /** `draw` of a Web Mercator view, `tiled` if a tile of the grid. */
+  private async drawView(view: View, tiled: boolean): Promise<RenderedImage> {
+    const args = viewArgs(view, tiled);
+    return this.draw(view, args, (handle) => this.wasm.renderer_set_view(handle, ...args));
   }
 
   /** The fetch-and-render loop of images; `setView` points a core at the view. */

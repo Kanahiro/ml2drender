@@ -3,13 +3,15 @@
 //! where the settled state is "visible iff placed").
 
 use super::anchors::{self, P};
-use super::layout::{CollisionBox, Resolved, SymbolBucket, overlap_mode};
+use super::layout::{CollisionBox, Resolved, SymbolBucket, SymbolFeature, overlap_mode};
 use super::shaping::{self, WritingMode};
 use crate::render::{Ctx, EXTENT, num};
 use crate::style::Layer;
 use std::rc::Rc;
 
 pub const VIEWPORT_PADDING: f64 = 100.0;
+/// Native's padding for `MapMode::Tile` ("much larger for static tiles to avoid clipped labels").
+pub const TILE_VIEWPORT_PADDING: f64 = 1024.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Overlap {
@@ -186,6 +188,7 @@ fn circle_and_rect(cx: f64, cy: f64, r: f64, x1: f64, y1: f64, x2: f64, y2: f64)
 }
 
 pub struct CollisionIndex {
+    padding: f64,
     pub grid: GridIndex,
     pub ignored: GridIndex,
     screen_right: f64,
@@ -195,13 +198,14 @@ pub struct CollisionIndex {
 }
 
 impl CollisionIndex {
-    pub fn new(width: f64, height: f64) -> CollisionIndex {
-        let (w, h) = (width + 2.0 * VIEWPORT_PADDING, height + 2.0 * VIEWPORT_PADDING);
+    pub fn new(width: f64, height: f64, padding: f64) -> CollisionIndex {
+        let (w, h) = (width + 2.0 * padding, height + 2.0 * padding);
         CollisionIndex {
+            padding,
             grid: GridIndex::new(w, h, 25.0),
             ignored: GridIndex::new(w, h, 25.0),
-            screen_right: width + VIEWPORT_PADDING,
-            screen_bottom: height + VIEWPORT_PADDING,
+            screen_right: width + padding,
+            screen_bottom: height + padding,
             grid_right: w,
             grid_bottom: h,
         }
@@ -213,7 +217,7 @@ impl CollisionIndex {
 
     #[allow(dead_code)]
     fn offscreen(&self, b: [f64; 4]) -> bool {
-        b[2] < VIEWPORT_PADDING || b[0] >= self.screen_right || b[3] < VIEWPORT_PADDING || b[1] > self.screen_bottom
+        b[2] < self.padding || b[0] >= self.screen_right || b[3] < self.padding || b[1] > self.screen_bottom
     }
 
     fn insert(&mut self, b: [f64; 4], mode: Overlap, group: u32, ignore: bool) {
@@ -243,31 +247,37 @@ pub struct InstancePlacement {
 
 /// Per-tile projection for collision boxes (CSS px, shifted by the viewport padding).
 pub struct TileProjection {
+    padding: f64,
     origin: P,
     scale: f64,
     transform: crate::tile::Transform,
 }
 
 impl TileProjection {
-    pub fn new(ctx: &Ctx, tile: &crate::tile::RenderTile) -> TileProjection {
+    pub fn new(ctx: &Ctx, tile: &crate::tile::RenderTile, padding: f64) -> TileProjection {
         TileProjection {
+            padding,
             origin: ctx.tile_origin(tile),
             scale: ctx.tile_px(tile) / EXTENT,
             transform: ctx.transform.clone(),
         }
     }
 
+    /// Tile units → world CSS px.
+    fn world(&self, p: P) -> P {
+        [self.origin[0] + p[0] * self.scale, self.origin[1] + p[1] * self.scale]
+    }
+
     /// Whether a tile point is on the map (see `Transform::in_domain`).
     pub fn in_domain(&self, p: P) -> bool {
-        self.transform.in_domain([self.origin[0] + p[0] * self.scale, self.origin[1] + p[1] * self.scale])
+        self.transform.in_domain(self.world(p))
     }
 
     /// Tile units → CSS px of the collision grid.
     pub fn project(&self, p: P) -> P {
-        let s =
-            self.transform.world_to_screen([self.origin[0] + p[0] * self.scale, self.origin[1] + p[1] * self.scale]);
+        let s = self.transform.world_to_screen(self.world(p));
         let r = self.transform.pixel_ratio;
-        [s[0] / r + VIEWPORT_PADDING, s[1] / r + VIEWPORT_PADDING]
+        [s[0] / r + self.padding, s[1] / r + self.padding]
     }
 }
 
@@ -277,52 +287,10 @@ pub fn variable_layout_shift(anchor: &str, width: f64, height: f64, text_offset:
     [-(h - 0.5) * width + text_offset[0] * text_box_scale, -(v - 0.5) * height + text_offset[1] * text_box_scale]
 }
 
-struct BoxParams<'a> {
-    proj: &'a TileProjection,
+struct BoxParams {
     text_pixel_ratio: f64,
     rotate_with_map: bool,
     translation: P,
-    group: u32,
-}
-
-impl CollisionIndex {
-    /// `placeCollisionBox` at pitch 0. Returns (box, placeable).
-    fn place_box(&self, b: &CollisionBox, mode: Overlap, p: &BoxParams, shift: Option<P>) -> ([f64; 4], bool) {
-        let x = b.anchor[0] + p.translation[0];
-        let y = b.anchor[1] + p.translation[1];
-        let pt = p.proj.project([x, y]);
-        let m = p.text_pixel_ratio;
-        let bx = if !p.rotate_with_map {
-            let (sx, sy) = shift.map_or((0.0, 0.0), |s| (s[0] * m, s[1] * m));
-            [pt[0] + sx + b.x1 * m, pt[1] + sy + b.y1 * m, pt[0] + sx + b.x2 * m, pt[1] + sy + b.y2 * m]
-        } else {
-            // `_projectCollisionBox` with the screen direction of the tile's x axis.
-            let east = p.proj.project([x + 1.0, y]);
-            let (tx, ty) = (east[0] - pt[0], east[1] - pt[1]);
-            let angle = (ty / tx).atan() + if tx < 0.0 { std::f64::consts::PI } else { 0.0 };
-            let (sin, cos) = angle.sin_cos();
-            let (ex, ey, sx, sy) = (cos, sin, -sin, cos);
-            let (mut bx, mut by) = (pt[0], pt[1]);
-            if let Some(s) = shift {
-                bx += ex * s[0] * m + sx * s[1] * m;
-                by += ey * s[0] * m + sy * s[1] * m;
-            }
-            let (x1, x2, y1, y2) = (b.x1 * m, b.x2 * m, b.y1 * m, b.y2 * m);
-            let (xh, yh) = ((x1 + x2) / 2.0, (y1 + y2) / 2.0);
-            let offsets = [[x1, y1], [xh, y1], [x2, y1], [x2, yh], [x2, y2], [xh, y2], [x1, y2], [x1, yh]];
-            let pts = offsets.map(|o| [bx + ex * o[0] + sx * o[1], by + ey * o[0] + sy * o[1]]);
-            [
-                pts.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min),
-                pts.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min),
-                pts.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max),
-                pts.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max),
-            ]
-        };
-        if !self.inside_grid(bx) || (mode != Overlap::Always && self.grid.hit_test(bx, mode, p.group)) {
-            return (bx, false);
-        }
-        (bx, true)
-    }
 }
 
 /// One symbol layer's buckets, as handed to placement.
@@ -334,95 +302,460 @@ pub struct LayerBuckets<'a> {
     pub group: u32,
 }
 
+/// `IntersectStatus`: which tile borders a box crosses (`flags`: 1 horizontal, 2 vertical), and
+/// the shorter of the two parts a border cuts it into.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+struct Intersect {
+    flags: u8,
+    min_section: i32,
+}
+
+/// `intersectsTileEdges` (with its quirk: a box crossing only a horizontal border keeps a
+/// section length of 0).
+fn intersects_edges(b: [f64; 4], e: [f64; 4]) -> Intersect {
+    let mut r = Intersect::default();
+    let mut m = (e[0] - b[0]).min(b[2] - e[0]) as i32;
+    if m <= 0 {
+        m = (e[2] - b[0]).min(b[2] - e[2]) as i32;
+    }
+    if m > 0 {
+        r.flags |= 2;
+        r.min_section = m;
+    }
+    let mut m = (e[1] - b[1]).min(b[3] - e[1]) as i32;
+    if m <= 0 {
+        m = (e[3] - b[1]).min(b[3] - e[3]) as i32;
+    }
+    if m > 0 {
+        r.flags |= 1;
+        r.min_section = r.min_section.min(m);
+    }
+    r
+}
+
+/// `isInsideTile`.
+fn inside_tile(b: [f64; 4], e: [f64; 4]) -> bool {
+    b[0] >= e[0] && b[1] >= e[1] && b[2] < e[2] && b[3] < e[3]
+}
+
+/// A tile view (`View::tiled`; Native's `TilePlacement`): the view is one tile of a grid of equal views
+/// placed independently. Point labels crossing a tile border are placed first, in an order both
+/// tiles agree on, so that each tile keeps the same of them.
+struct TileState {
+    /// The view's border in grid px.
+    borders: [f64; 4],
+    /// The borders of the views above, below, left and right.
+    neighbors: [[f64; 4]; 4],
+    /// The first pass (`populateIntersections`).
+    populate: bool,
+    /// `currentIntersectionPriority`: the bucket part being placed in the first pass.
+    priority: usize,
+}
+
+impl TileState {
+    fn new(t: &crate::tile::Transform, padding: f64) -> TileState {
+        let m = t.margin();
+        let (w, h) = (t.width - 2.0 * m, t.height - 2.0 * m);
+        let (x, y) = (padding + m, padding + m);
+        let b = [x, y, x + w, y + h];
+        let at = |dx: f64, dy: f64| [b[0] + dx, b[1] + dy, b[2] + dx, b[3] + dy];
+        TileState {
+            borders: b,
+            neighbors: [at(0.0, -h), at(0.0, h), at(-w, 0.0), at(w, 0.0)],
+            populate: true,
+            priority: 0,
+        }
+    }
+
+    /// Crossing of the view's border, or else of a neighbor's (a label crossing a neighbor's
+    /// border is placed first there, and may hide one crossing this view's).
+    fn intersects(&self, b: [f64; 4]) -> Intersect {
+        let mut r = intersects_edges(b, self.borders);
+        for n in &self.neighbors {
+            if r.flags != 0 {
+                break;
+            }
+            r = intersects_edges(b, *n);
+        }
+        r
+    }
+}
+
+/// Tiles of a layer's buckets, by (overscaled z, wrap, x, y).
+type OwnedTiles = crate::hash::HashSet<(u8, i32, u32, u32)>;
+
 /// Place all symbol layers (top-most first). Returns, per layer and bucket, the placement of
-/// each instance.
-pub fn place(ctx: &Ctx, layers: &[LayerBuckets]) -> Vec<Vec<Vec<InstancePlacement>>> {
+/// each instance. `tiled`: the view is a tile (see `View::tiled`).
+pub fn place(ctx: &Ctx, layers: &[LayerBuckets], tiled: bool) -> Vec<Vec<Vec<InstancePlacement>>> {
     let t = ctx.transform;
-    let mut index = CollisionIndex::new(t.width, t.height);
+    let padding = if tiled { TILE_VIEWPORT_PADDING } else { VIEWPORT_PADDING };
+    let mut index = CollisionIndex::new(t.width, t.height, padding);
     let mut out: Vec<Vec<Vec<InstancePlacement>>> = layers
         .iter()
         .map(|l| l.buckets.iter().map(|b| vec![InstancePlacement::default(); b.instances.len()]).collect())
         .collect();
-    for li in (0..layers.len()).rev() {
-        let lb = &layers[li];
-        let Some(first) = lb.buckets.first() else { continue };
-        let res = Resolved::new(lb.layer, ctx, &first.tile);
-        // Tiles in placement order: higher zoom first, then wrap, z, x, y.
-        let mut order: Vec<usize> = (0..lb.buckets.len()).collect();
-        order.sort_by_key(|&i| {
-            let tl = &lb.buckets[i].tile;
-            (std::cmp::Reverse(tl.overscaled_z), tl.wrap, tl.overscaled_z, tl.canonical.x, tl.canonical.y)
-        });
-        // Bucket parts: whole buckets, or sort-key ranges sorted across tiles.
-        let mut parts: Vec<(f64, usize, usize, usize)> = Vec::new();
-        for &bi in &order {
-            let b = &lb.buckets[bi];
+    let plans: Vec<Option<(Resolved, Vec<(f64, usize, usize, usize)>)>> = layers
+        .iter()
+        .map(|lb| {
+            let first = lb.buckets.first()?;
+            let res = Resolved::new(lb.layer, ctx, &first.tile);
+            // Tiles in placement order: higher zoom first, then wrap, z, x, y.
+            let mut order: Vec<usize> = (0..lb.buckets.len()).collect();
+            order.sort_by_key(|&i| {
+                let tl = &lb.buckets[i].tile;
+                (std::cmp::Reverse(tl.overscaled_z), tl.wrap, tl.overscaled_z, tl.canonical.x, tl.canonical.y)
+            });
+            // Bucket parts: whole buckets, or sort-key ranges sorted across tiles.
+            let mut parts: Vec<(f64, usize, usize, usize)> = Vec::new();
+            for &bi in &order {
+                let b = &lb.buckets[bi];
+                if res.sort_by_key {
+                    parts.extend(b.sort_key_ranges.iter().map(|r| (r.0, bi, r.1, r.2)));
+                } else {
+                    parts.push((0.0, bi, 0, b.instances.len()));
+                }
+            }
             if res.sort_by_key {
-                parts.extend(b.sort_key_ranges.iter().map(|r| (r.0, bi, r.1, r.2)));
-            } else {
-                parts.push((0.0, bi, 0, b.instances.len()));
+                parts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            }
+            Some((res, parts))
+        })
+        .collect();
+    // A tile view keeps the anchors in each tile's buffer; a tile drawn with its neighbor leaves
+    // the neighbor's labels to it.
+    let owned: Vec<OwnedTiles> = layers
+        .iter()
+        .map(|lb| {
+            if !tiled {
+                return OwnedTiles::default();
+            }
+            lb.buckets
+                .iter()
+                .map(|b| (b.tile.overscaled_z, b.tile.wrap, b.tile.canonical.x, b.tile.canonical.y))
+                .collect()
+        })
+        .collect();
+    let mut placers: crate::hash::HashMap<(usize, usize), BucketPlacer> = Default::default();
+    let placer = |li: usize, bi: usize| -> BucketPlacer {
+        let (res, _) = plans[li].as_ref().expect("a layer with buckets");
+        BucketPlacer::new(ctx, &layers[li], res, &layers[li].buckets[bi], padding, &owned[li], tiled)
+    };
+    let mut seen: crate::hash::HashSet<(usize, usize, usize)> = Default::default();
+    let mut tile = tiled.then(|| TileState::new(t, padding));
+    if let Some(ts) = &mut tile {
+        // Point labels crossing a tile border, by bucket part (`priority`), then crossing both
+        // borders, the longer cut-off part, the anchor and the text. A bucket part is a layer's
+        // labels with one sort key, in all its tiles: the order does not depend on the tile
+        // holding a label, so that a tile drawn with its neighbors (a margin) places the same
+        // labels as alone, where they come from its buffer.
+        let mut intersections: Vec<(usize, Intersect, usize, usize, usize)> = Vec::new();
+        let mut part: Option<(usize, f64)> = None;
+        for li in (0..layers.len()).rev() {
+            let Some((res, parts)) = &plans[li] else { continue };
+            if res.placement != "point" {
+                continue;
+            }
+            for &(key, bi, start, end) in parts {
+                let p = placers.entry((li, bi)).or_insert_with(|| placer(li, bi));
+                // Per bucket, as Native (`symbol-avoid-edges` may depend on the tile's zoom).
+                if p.avoid_edges.is_some() {
+                    continue;
+                }
+                if part.is_some_and(|q| q != (li, key)) {
+                    ts.priority += 1;
+                }
+                part = Some((li, key));
+                for i in p.order(start, end) {
+                    if p.skipped(i) {
+                        continue;
+                    }
+                    let s = p.intersects(i, ts);
+                    if s.flags != 0 {
+                        intersections.push((ts.priority, s, li, bi, i));
+                    }
+                }
             }
         }
-        if res.sort_by_key {
-            parts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        // The label text (Native compares hashes of it), only for the labels crossing a border.
+        // Features by source index, per bucket with such labels.
+        let mut features: crate::hash::HashMap<(usize, usize), crate::hash::HashMap<usize, &SymbolFeature>> =
+            Default::default();
+        let mut keyed: Vec<_> = intersections
+            .into_iter()
+            .map(|x| {
+                let (_, _, li, bi, i) = x;
+                let b = &layers[li].buckets[bi];
+                let by_index =
+                    features.entry((li, bi)).or_insert_with(|| b.features.iter().map(|f| (f.f.index, f)).collect());
+                let inst = &b.instances[i];
+                let text: String = by_index
+                    .get(&inst.feature_index)
+                    .and_then(|f| f.text.as_ref())
+                    .map(|t| t.sections.iter().map(|s| s.text.as_str()).collect())
+                    .unwrap_or_default();
+                // In world px: the anchors of tiles drawn together compare as in one tile.
+                (x, placers[&(li, bi)].proj.world(inst.anchor), text)
+            })
+            .collect();
+        keyed.sort_by(|(a, aa, at), (b, ba, bt)| {
+            a.0.cmp(&b.0)
+                .then(b.1.flags.cmp(&a.1.flags))
+                .then(b.1.min_section.cmp(&a.1.min_section))
+                .then(aa[1].total_cmp(&ba[1]))
+                .then(aa[0].total_cmp(&ba[0]))
+                .then(at.cmp(bt))
+        });
+        let intersections = keyed.into_iter().map(|(x, _, _)| x);
+        for (priority, _, li, bi, i) in intersections {
+            ts.priority = priority;
+            if seen.contains(&(li, bi, i)) {
+                continue;
+            }
+            let p = &placers[&(li, bi)];
+            let placed = p.place_symbol(i, &mut index, &mut out[li][bi][i], Some(ts));
+            // Labels with variable anchors try their other anchors in the second pass.
+            if !placed && p.has_variable_anchors {
+                continue;
+            }
+            seen.insert((li, bi, i));
         }
-        for (_, bi, start, end) in parts {
-            place_bucket_part(ctx, lb, &res, &lb.buckets[bi], start, end, &mut index, &mut out[li][bi]);
+        ts.populate = false;
+    }
+    for li in (0..layers.len()).rev() {
+        let Some((_, parts)) = &plans[li] else { continue };
+        for &(_, bi, start, end) in parts {
+            let p = placers.entry((li, bi)).or_insert_with(|| placer(li, bi));
+            for i in p.order(start, end) {
+                if !seen.contains(&(li, bi, i)) {
+                    p.place_symbol(i, &mut index, &mut out[li][bi][i], tile.as_ref());
+                }
+            }
         }
     }
     out
 }
 
-#[allow(clippy::too_many_arguments)]
-fn place_bucket_part(
-    ctx: &Ctx,
-    lb: &LayerBuckets,
-    res: &Resolved,
-    bucket: &SymbolBucket,
-    start: usize,
-    end: usize,
-    index: &mut CollisionIndex,
-    out: &mut [InstancePlacement],
-) {
-    let layer = lb.layer;
-    let tile = bucket.tile;
-    let lay = |n: &str| ctx.layout(layer, n, None, &tile);
-    let text_optional = lay("text-optional").truthy();
-    let icon_optional = lay("icon-optional").truthy();
-    let text_mode = Overlap::from(overlap_mode(layer, ctx, &tile, lb.raw, "text"));
-    let icon_mode = Overlap::from(overlap_mode(layer, ctx, &tile, lb.raw, "icon"));
-    let has_text_data = !bucket.text.is_empty();
-    let has_icon_data = !bucket.icon.is_empty();
-    let always_show_text =
-        text_mode == Overlap::Always && (icon_mode == Overlap::Always || !has_icon_data || icon_optional);
-    let always_show_icon =
-        icon_mode == Overlap::Always && (text_mode == Overlap::Always || !has_text_data || text_optional);
-    let rotate_with_map = res.text_rotation_alignment == "map";
-    let has_icon_text_fit = lay("icon-text-fit").as_str().is_some_and(|s| s != "none");
-    let text_ignore = lay("text-ignore-placement").truthy();
-    let icon_ignore = lay("icon-ignore-placement").truthy();
-    let overscale = 2f64.powi(tile.overscaled_z as i32 - tile.canonical.z as i32);
-    let proj = TileProjection::new(ctx, &tile);
-    let to_tile = EXTENT / ctx.tile_px(&tile);
-    let tr_text = ctx.translate(layer, "text", &tile);
-    let tr_icon = ctx.translate(layer, "icon", &tile);
-    let group = lb.group;
-    let params = |translation: P| BoxParams {
-        proj: &proj,
-        text_pixel_ratio: 512.0 * overscale / EXTENT,
-        rotate_with_map,
-        translation: [translation[0] * to_tile, translation[1] * to_tile],
-        group,
-    };
-    let (text_params, icon_params) = (params(tr_text), params(tr_icon));
-    let text_padding = num(&lay("text-padding"));
+/// A bucket's placement settings (`PlacementContext`).
+struct BucketPlacer<'a> {
+    ctx: &'a Ctx<'a>,
+    bucket: &'a SymbolBucket,
+    owned: &'a OwnedTiles,
+    tiled: bool,
+    /// `symbol-z-order: viewport-y`: the bucket's instances in placement order, sorted once.
+    viewport_y: Option<std::cell::OnceCell<Vec<usize>>>,
+    text_optional: bool,
+    icon_optional: bool,
+    text_mode: Overlap,
+    icon_mode: Overlap,
+    always_show_text: bool,
+    always_show_icon: bool,
+    has_icon_text_fit: bool,
+    text_ignore: bool,
+    icon_ignore: bool,
+    group: u32,
+    text_padding: f64,
+    proj: TileProjection,
+    text_params: BoxParams,
+    icon_params: BoxParams,
+    /// `getAvoidEdges`: in a tile view, `symbol-placement: line` labels and `symbol-avoid-edges` stay inside the tile.
+    avoid_edges: Option<[f64; 4]>,
+    has_variable_anchors: bool,
+}
 
-    let mut place_symbol = |i: usize, out: &mut InstancePlacement| {
+impl<'a> BucketPlacer<'a> {
+    fn new(
+        ctx: &'a Ctx<'a>,
+        lb: &LayerBuckets,
+        res: &Resolved,
+        bucket: &'a SymbolBucket,
+        padding: f64,
+        owned: &'a OwnedTiles,
+        tiled: bool,
+    ) -> Self {
+        let layer = lb.layer;
+        let tile = bucket.tile;
+        let lay = |n: &str| ctx.layout(layer, n, None, &tile);
+        let text_optional = lay("text-optional").truthy();
+        let icon_optional = lay("icon-optional").truthy();
+        let text_mode = Overlap::from(overlap_mode(layer, ctx, &tile, lb.raw, "text"));
+        let icon_mode = Overlap::from(overlap_mode(layer, ctx, &tile, lb.raw, "icon"));
+        let has_text_data = !bucket.text.is_empty();
+        let has_icon_data = !bucket.icon.is_empty();
+        let overscale = 2f64.powi(tile.overscaled_z as i32 - tile.canonical.z as i32);
+        let to_tile = EXTENT / ctx.tile_px(&tile);
+        let params = |side: &str| {
+            let translation = ctx.translate(layer, side, &tile);
+            BoxParams {
+                text_pixel_ratio: 512.0 * overscale / EXTENT,
+                rotate_with_map: res.text_rotation_alignment == "map",
+                translation: [translation[0] * to_tile, translation[1] * to_tile],
+            }
+        };
+        // Not `line-center` (Native's `getAvoidEdges`): those are placed in the second pass and may
+        // be cut at the border.
+        let avoid_edges = (tiled && (res.placement == "line" || lay("symbol-avoid-edges").truthy()))
+            .then(|| TileState::new(ctx.transform, padding).borders);
+        BucketPlacer {
+            ctx,
+            bucket,
+            owned,
+            tiled,
+            viewport_y: (res.z_order == "viewport-y").then(std::cell::OnceCell::new),
+            text_optional,
+            icon_optional,
+            text_mode,
+            icon_mode,
+            always_show_text: text_mode == Overlap::Always
+                && (icon_mode == Overlap::Always || !has_icon_data || icon_optional),
+            always_show_icon: icon_mode == Overlap::Always
+                && (text_mode == Overlap::Always || !has_text_data || text_optional),
+            has_icon_text_fit: lay("icon-text-fit").as_str().is_some_and(|s| s != "none"),
+            text_ignore: lay("text-ignore-placement").truthy(),
+            icon_ignore: lay("icon-ignore-placement").truthy(),
+            group: lb.group,
+            text_padding: num(&lay("text-padding")),
+            proj: TileProjection::new(ctx, &tile, padding),
+            text_params: params("text"),
+            icon_params: params("icon"),
+            avoid_edges,
+            has_variable_anchors: bucket.instances.iter().any(|i| !i.anchor_offsets.is_empty()),
+        }
+    }
+
+    /// Instances of the part `start..end` in placement order.
+    fn order(&self, start: usize, end: usize) -> impl Iterator<Item = usize> + '_ {
+        let sorted = self.viewport_y.as_ref().map(|cell| {
+            cell.get_or_init(|| {
+                let mut v = sorted_symbol_indexes(self.bucket, self.ctx.transform.bearing_rad);
+                v.reverse();
+                v
+            })
+        });
+        let range = if sorted.is_some() { 0..0 } else { start..end };
+        sorted.into_iter().flatten().copied().chain(range)
+    }
+
+    /// A tile view: an anchor in the buffer of this tile whose own tile is placed too.
+    fn skipped(&self, i: usize) -> bool {
+        if !self.tiled {
+            return false;
+        }
+        let a = self.bucket.instances[i].anchor;
+        let (dx, dy) = ((a[0] / EXTENT).floor() as i64, (a[1] / EXTENT).floor() as i64);
+        if dx == 0 && dy == 0 {
+            return false;
+        }
+        let t = &self.bucket.tile;
+        let n = 1i64 << t.canonical.z;
+        let y = t.canonical.y as i64 + dy;
+        let x = t.wrap as i64 * n + t.canonical.x as i64 + dx;
+        (0..n).contains(&y)
+            && self.owned.contains(&(t.overscaled_z, x.div_euclid(n) as i32, x.rem_euclid(n) as u32, y as u32))
+    }
+
+    /// `symbolIntersectsTileEdges`: the text box (at the first variable anchor) and the icon box.
+    fn intersects(&self, i: usize, ts: &TileState) -> Intersect {
+        let inst = &self.bucket.instances[i];
+        let first = inst.anchor_offsets.first();
+        let shift = |b: &CollisionBox| {
+            first.map(|(anchor, offset)| {
+                variable_layout_shift(anchor, b.x2 - b.x1, b.y2 - b.y1, *offset, inst.text_box_scale)
+            })
+        };
+        let mut r = Intersect::default();
+        if let Some(b) = &inst.text_box {
+            r = ts.intersects(self.project_box(b, &self.text_params, shift(b)));
+        }
+        if let Some(b) = &inst.icon_box {
+            let s = if self.has_icon_text_fit && self.icon_mode == Overlap::Never { shift(b) } else { None };
+            let ri = ts.intersects(self.project_box(b, &self.icon_params, s));
+            r.flags |= ri.flags;
+            r.min_section = r.min_section.max(ri.min_section);
+        }
+        r
+    }
+
+    /// `getProjectedCollisionBoundaries` at pitch 0.
+    fn project_box(&self, b: &CollisionBox, p: &BoxParams, shift: Option<P>) -> [f64; 4] {
+        let x = b.anchor[0] + p.translation[0];
+        let y = b.anchor[1] + p.translation[1];
+        let pt = self.proj.project([x, y]);
+        let m = p.text_pixel_ratio;
+        if !p.rotate_with_map {
+            let (sx, sy) = shift.map_or((0.0, 0.0), |s| (s[0] * m, s[1] * m));
+            return [pt[0] + sx + b.x1 * m, pt[1] + sy + b.y1 * m, pt[0] + sx + b.x2 * m, pt[1] + sy + b.y2 * m];
+        }
+        // `_projectCollisionBox` with the screen direction of the tile's x axis.
+        let east = self.proj.project([x + 1.0, y]);
+        let (tx, ty) = (east[0] - pt[0], east[1] - pt[1]);
+        let angle = (ty / tx).atan() + if tx < 0.0 { std::f64::consts::PI } else { 0.0 };
+        let (sin, cos) = angle.sin_cos();
+        let (ex, ey, sx, sy) = (cos, sin, -sin, cos);
+        let (mut bx, mut by) = (pt[0], pt[1]);
+        if let Some(s) = shift {
+            bx += ex * s[0] * m + sx * s[1] * m;
+            by += ey * s[0] * m + sy * s[1] * m;
+        }
+        let (x1, x2, y1, y2) = (b.x1 * m, b.x2 * m, b.y1 * m, b.y2 * m);
+        let (xh, yh) = ((x1 + x2) / 2.0, (y1 + y2) / 2.0);
+        let offsets = [[x1, y1], [xh, y1], [x2, y1], [x2, yh], [x2, y2], [xh, y2], [x1, y2], [x1, yh]];
+        let pts = offsets.map(|o| [bx + ex * o[0] + sx * o[1], by + ey * o[0] + sy * o[1]]);
+        [
+            pts.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min),
+            pts.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min),
+            pts.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max),
+            pts.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max),
+        ]
+    }
+
+    /// `placeCollisionBox` at pitch 0. Returns (box, placeable).
+    fn place_box(
+        &self,
+        index: &CollisionIndex,
+        b: &CollisionBox,
+        mode: Overlap,
+        p: &BoxParams,
+        shift: Option<P>,
+    ) -> ([f64; 4], bool) {
+        let bx = self.project_box(b, p, shift);
+        let placeable = self.avoid_edges.is_none_or(|e| inside_tile(bx, e))
+            && index.inside_grid(bx)
+            && (mode == Overlap::Always || !index.grid.hit_test(bx, mode, self.group));
+        (bx, placeable)
+    }
+
+    /// `canPlaceAtVariableAnchor`: in a tile view, a label crosses the tile border only at its first
+    /// anchor, if it does without the anchor's shift too, in the first pass.
+    fn can_place_at(&self, ts: Option<&TileState>, b: &CollisionBox, first: bool, shift: P) -> bool {
+        let Some(ts) = ts else { return true };
+        if ts.populate {
+            if first && intersects_edges(self.project_box(b, &self.text_params, None), ts.borders).flags != 0 {
+                return true;
+            }
+            // Only the most important labels try their other anchors now.
+            if ts.priority > 0 {
+                return false;
+            }
+        }
+        intersects_edges(self.project_box(b, &self.text_params, Some(shift)), ts.borders).flags == 0
+    }
+
+    /// Places instance `i` (`placeSymbol`). Returns whether its text or icon shows.
+    fn place_symbol(
+        &self,
+        i: usize,
+        index: &mut CollisionIndex,
+        out: &mut InstancePlacement,
+        ts: Option<&TileState>,
+    ) -> bool {
+        *out = InstancePlacement::default();
+        let bucket = self.bucket;
         let inst = &bucket.instances[i];
         // A world copy past a projection's antimeridian (also drawn on the map's other side).
-        if !proj.in_domain(inst.anchor) {
-            return;
+        if !self.proj.in_domain(inst.anchor) || self.skipped(i) {
+            return false;
         }
+        let (text_mode, icon_mode) = (self.text_mode, self.icon_mode);
         let mut placed_text: Option<([f64; 4], bool)> = None;
         let mut placed_vertical = false;
         let mut shift: Option<P> = None;
@@ -432,16 +765,21 @@ fn place_bucket_part(
             let mut place_variable =
                 |text_box: &CollisionBox, icon_box: Option<&CollisionBox>, out: &mut InstancePlacement| {
                     let (width, height) = (text_box.x2 - text_box.x1, text_box.y2 - text_box.y1);
-                    let icon_box = if has_icon_text_fit && icon_mode == Overlap::Never { icon_box } else { None };
+                    let icon_box = if self.has_icon_text_fit && icon_mode == Overlap::Never { icon_box } else { None };
                     let passes = if text_mode == Overlap::Never { 1 } else { 2 };
                     let mut mode = Overlap::Never;
                     let mut last = None;
                     for _ in 0..passes {
                         for (anchor, offset) in &inst.anchor_offsets {
                             let s = variable_layout_shift(anchor, width, height, *offset, inst.text_box_scale);
-                            let r = index.place_box(text_box, mode, &text_params, Some(s));
+                            // The first anchor by its type, as Native compares it (a repeated anchor
+                            // counts as the first too).
+                            if !self.can_place_at(ts, text_box, *anchor == inst.anchor_offsets[0].0, s) {
+                                continue;
+                            }
+                            let r = self.place_box(index, text_box, mode, &self.text_params, Some(s));
                             if let Some(ib) = icon_box
-                                && !index.place_box(ib, mode, &icon_params, Some(s)).1
+                                && !self.place_box(index, ib, mode, &self.icon_params, Some(s)).1
                             {
                                 continue;
                             }
@@ -471,7 +809,7 @@ fn place_bucket_part(
                 let r = match (m, vertical_box) {
                     (WritingMode::Vertical, Some(vb)) => {
                         let r = if inst.anchor_offsets.is_empty() {
-                            Some(index.place_box(&vb, text_mode, &text_params, None))
+                            Some(self.place_box(index, &vb, text_mode, &self.text_params, None))
                         } else if !placed_text.is_some_and(|p| p.1) {
                             place_variable(&vb, inst.vertical_icon_box.as_ref(), out)
                         } else {
@@ -481,7 +819,7 @@ fn place_bucket_part(
                         r
                     }
                     _ if inst.anchor_offsets.is_empty() => {
-                        Some(index.place_box(text_box, text_mode, &text_params, None))
+                        Some(self.place_box(index, text_box, text_mode, &self.text_params, None))
                     }
                     _ => place_variable(text_box, inst.icon_box.as_ref(), out),
                 };
@@ -496,15 +834,16 @@ fn place_bucket_part(
         let mut circles: Option<(Vec<[f64; 3]>, bool)> = None;
         if let (Some(d), Some(sym)) = (inst.collision_circle_diameter, inst.text[1]) {
             let c = place_circles(
-                ctx,
+                self.ctx,
                 bucket,
                 &bucket.text[sym],
                 index,
                 text_mode,
-                group,
+                self.group,
                 d,
-                text_padding,
-                text_params.translation,
+                self.text_padding,
+                self.text_params.translation,
+                self.avoid_edges,
             );
             place_text = text_mode == Overlap::Always || (!c.0.is_empty() && !c.1);
             circles = Some(c);
@@ -512,13 +851,13 @@ fn place_bucket_part(
         let mut placed_icon: Option<([f64; 4], bool)> = None;
         if let Some(icon_box) = &inst.icon_box {
             let b = if placed_vertical { inst.vertical_icon_box.as_ref().unwrap_or(icon_box) } else { icon_box };
-            placed_icon =
-                Some(index.place_box(b, icon_mode, &icon_params, if has_icon_text_fit { shift } else { None }));
+            let s = if self.has_icon_text_fit { shift } else { None };
+            placed_icon = Some(self.place_box(index, b, icon_mode, &self.icon_params, s));
         }
         let mut place_icon = placed_icon.is_some_and(|p| p.1);
         let icon_without_text =
-            text_optional || (inst.num_glyph_vertices == 0 && inst.num_vertical_glyph_vertices == 0);
-        let text_without_icon = icon_optional || inst.num_icon_vertices == 0;
+            self.text_optional || (inst.num_glyph_vertices == 0 && inst.num_vertical_glyph_vertices == 0);
+        let text_without_icon = self.icon_optional || inst.num_icon_vertices == 0;
         if !icon_without_text && !text_without_icon {
             place_text = place_text && place_icon;
             place_icon = place_text;
@@ -527,30 +866,22 @@ fn place_bucket_part(
         } else if !icon_without_text {
             place_icon = place_icon && place_text;
         }
-        if place_text && placed_text.is_some_and(|p| p.1) {
-            index.insert(placed_text.unwrap().0, text_mode, group, text_ignore);
+        let group = self.group;
+        if place_text && let Some((b, true)) = placed_text {
+            index.insert(b, text_mode, group, self.text_ignore);
         }
-        if place_icon && placed_icon.is_some_and(|p| p.1) {
-            index.insert(placed_icon.unwrap().0, icon_mode, group, icon_ignore);
+        if place_icon && let Some((b, true)) = placed_icon {
+            index.insert(b, icon_mode, group, self.icon_ignore);
         }
         if let (Some((cs, _)), true) = (&circles, place_text) {
-            let grid = if text_ignore { &mut index.ignored } else { &mut index.grid };
+            let grid = if self.text_ignore { &mut index.ignored } else { &mut index.grid };
             for c in cs {
                 grid.insert_circle(text_mode, group, c[0], c[1], c[2]);
             }
         }
-        out.text = place_text || always_show_text;
-        out.icon = place_icon || always_show_icon;
-    };
-
-    if res.z_order == "viewport-y" {
-        for &i in sorted_symbol_indexes(bucket, ctx.transform.bearing_rad).iter().rev() {
-            place_symbol(i, &mut out[i]);
-        }
-    } else {
-        for (i, o) in out.iter_mut().enumerate().take(end).skip(start) {
-            place_symbol(i, o);
-        }
+        out.text = place_text || self.always_show_text;
+        out.icon = place_icon || self.always_show_icon;
+        out.text || out.icon
     }
 }
 
@@ -582,13 +913,14 @@ fn place_circles(
     diameter: f64,
     padding: f64,
     translation: P,
+    avoid_edges: Option<[f64; 4]>,
 ) -> (Vec<[f64; 3]>, bool) {
     let font_size = bucket.text_size.for_feature(ctx.transform.zoom, symbol.size);
     let Some(path) = super::projection::label_path(ctx, bucket, symbol, font_size, translation) else {
         return (vec![], false);
     };
     let radius = diameter * 0.5 + padding;
-    let (min, max) = ([-VIEWPORT_PADDING; 2], [index.screen_right, index.screen_bottom]);
+    let (min, max) = ([-index.padding; 2], [index.screen_right, index.screen_bottom]);
     let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
     for p in &path {
         lo = [lo[0].min(p[0]), lo[1].min(p[1])];
@@ -610,10 +942,13 @@ fn place_circles(
         for i in 0..n {
             let t = i as f64 / (n.max(2) - 1) as f64;
             let p = interp.lerp(t);
-            let (cx, cy) = (p[0] + VIEWPORT_PADDING, p[1] + VIEWPORT_PADDING);
+            let (cx, cy) = (p[0] + index.padding, p[1] + index.padding);
             circles.push([cx, cy, radius]);
-            in_grid |= index.inside_grid([cx - radius, cy - radius, cx + radius, cy + radius]);
-            if mode != Overlap::Always && index.grid.hit_test_circle(cx, cy, radius, mode, group) {
+            let b = [cx - radius, cy - radius, cx + radius, cy + radius];
+            in_grid |= index.inside_grid(b);
+            if avoid_edges.is_some_and(|e| !inside_tile(b, e))
+                || (mode != Overlap::Always && index.grid.hit_test_circle(cx, cy, radius, mode, group))
+            {
                 return (vec![], true);
             }
         }

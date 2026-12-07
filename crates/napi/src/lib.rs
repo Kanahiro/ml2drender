@@ -31,6 +31,7 @@ impl From<View> for ml2drender::View {
             height: v.height,
             pixel_ratio: v.pixel_ratio,
             margin: v.margin,
+            tiled: false,
         }
     }
 }

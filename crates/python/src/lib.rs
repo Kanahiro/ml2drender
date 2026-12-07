@@ -29,10 +29,12 @@ impl View {
         pixel_ratio: f64,
         margin: u32,
     ) -> Self {
-        View(ml2drender::View { center: [center.0, center.1], zoom, bearing, width, height, pixel_ratio, margin })
+        let center = [center.0, center.1];
+        View(ml2drender::View { center, zoom, bearing, width, height, pixel_ratio, margin, tiled: false })
     }
 
-    /// The XYZ tile `z/x/y` of the Web Mercator grid, `tile_size` CSS pixels square.
+    /// The XYZ tile `z/x/y` of the Web Mercator grid, `tile_size` CSS pixels square, with labels
+    /// placed so that tiles rendered separately join (see `ml2drender::View::tiled`).
     #[staticmethod]
     #[pyo3(signature = (z, x, y, tile_size = 256))]
     fn tile(z: u8, x: u32, y: u32, tile_size: u32) -> Self {
