@@ -24,18 +24,51 @@ pub const EXTENT: f64 = 8192.0;
 /// projected segments curve.
 const PROJECTED_SEGMENT: f64 = EXTENT / 32.0;
 
-/// `line` with segments longer than `max` split evenly.
-pub fn densify(line: &[[f64; 2]], max: f64) -> Vec<[f64; 2]> {
+/// Most a projected segment's midpoint may stray from its projected chord's, in output pixels.
+pub const BEND_PX: f64 = 0.25;
+
+/// Most halvings of a segment for `BEND_PX` (near an azimuthal projection's antipode, a short
+/// segment turns around much of the map).
+const BEND_DEPTH: u32 = 6;
+
+fn mid(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
+    [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0]
+}
+
+/// `line` with segments longer than `max` split evenly, then halved while the midpoint projected
+/// with `project` is more than `tol` (projected units) off the middle of the projected chord. Ends
+/// off the map (NaN) are not split: the map's edge cuts there.
+pub fn densify(line: &[[f64; 2]], max: f64, tol: f64, project: impl Fn([f64; 2]) -> [f64; 2]) -> Vec<[f64; 2]> {
+    type P = ([f64; 2], [f64; 2]);
+    fn bend(a: P, b: P, depth: u32, tol: f64, project: &impl Fn([f64; 2]) -> [f64; 2], out: &mut Vec<[f64; 2]>) {
+        let m = mid(a.0, b.0);
+        let (pm, c) = (project(m), mid(a.1, b.1));
+        if depth == 0 || !((pm[0] - c[0]).powi(2) + (pm[1] - c[1]).powi(2) > tol * tol) {
+            return;
+        }
+        bend(a, (m, pm), depth - 1, tol, project, out);
+        out.push(m);
+        bend((m, pm), b, depth - 1, tol, project, out);
+    }
     let mut out = Vec::with_capacity(line.len());
+    let mut prev: Option<P> = None;
+    let mut push = |p: [f64; 2], out: &mut Vec<[f64; 2]>| {
+        let q = (p, project(p));
+        if let Some(a) = prev {
+            bend(a, q, BEND_DEPTH, tol, &project, out);
+        }
+        out.push(p);
+        prev = Some(q);
+    };
     for (i, &p) in line.iter().enumerate() {
         if let Some(&a) = i.checked_sub(1).map(|j| &line[j]) {
             let n = (((p[0] - a[0]).powi(2) + (p[1] - a[1]).powi(2)).sqrt() / max).ceil() as usize;
-            out.extend((1..n).map(|k| {
+            for k in 1..n {
                 let t = k as f64 / n as f64;
-                [a[0] + (p[0] - a[0]) * t, a[1] + (p[1] - a[1]) * t]
-            }));
+                push([a[0] + (p[0] - a[0]) * t, a[1] + (p[1] - a[1]) * t], &mut out);
+            }
         }
-        out.push(p);
+        push(p, &mut out);
     }
     out
 }
@@ -96,12 +129,17 @@ fn subdivide(points: &mut Vec<[f64; 2]>, triangles: &[usize], max: f64) -> Vec<u
     out
 }
 
-/// A feature's lines or rings as drawn with `ctx`: split for a projected output.
-pub fn drawn_geometry<'a>(ctx: &Ctx, geometry: &'a [Vec<[f64; 2]>]) -> std::borrow::Cow<'a, [Vec<[f64; 2]>]> {
-    if ctx.transform.is_projected() {
-        geometry.iter().map(|l| densify(l, PROJECTED_SEGMENT)).collect::<Vec<_>>().into()
-    } else {
-        geometry.into()
+/// A feature's lines or rings in `tile` as drawn with `ctx`: split for a projected output.
+pub fn drawn_geometry<'a>(
+    ctx: &Ctx,
+    tile: &RenderTile,
+    geometry: &'a [Vec<[f64; 2]>],
+) -> std::borrow::Cow<'a, [Vec<[f64; 2]>]> {
+    match ctx.tile_to_crs(tile) {
+        Some((project, tol)) => {
+            geometry.iter().map(|l| densify(l, PROJECTED_SEGMENT, tol, &project)).collect::<Vec<_>>().into()
+        }
+        None => geometry.into(),
     }
 }
 
@@ -135,11 +173,11 @@ pub struct TileFeatures<'a> {
 
 impl TileFeatures<'_> {
     /// `build`'s result for `layer` in this tile, shared by its layout group. It must depend
-    /// only on the tile, the layer's source data and layout, and whether `ctx` is projected
-    /// (geometry is split then), not on paint or the camera: it is reused across layers and renders.
+    /// only on the tile, the layer's source data and layout, and the CRS `ctx` projects to, if any
+    /// (geometry is split for it then), not on paint or the camera: it is reused across layers and renders.
     pub fn bucket<T: 'static>(&self, layer: &Layer, ctx: &Ctx, build: impl FnOnce() -> T) -> Rc<T> {
-        if ctx.transform.is_projected() {
-            return self.bucket_keyed(&format!("{}\0projected", layer.layout_group), build);
+        if let Some(crs) = ctx.transform.crs_key() {
+            return self.bucket_keyed(&format!("{}\0{crs:x}", layer.layout_group), build);
         }
         self.bucket_keyed(&layer.layout_group, build)
     }
@@ -206,7 +244,7 @@ impl FillBucket {
             // MapLibre fills any geometry as rings (a line too); points have no area.
             .filter(|(_, f)| f.ty != GeomType::Point)
             .map(|(i, f)| {
-                let rings = drawn_geometry(ctx, &f.geometry);
+                let rings = drawn_geometry(ctx, &tf.tile, &f.geometry);
                 let polygons = classify_ring_indices(&rings, 500)
                     .into_iter()
                     .map(|polygon| {
@@ -307,6 +345,18 @@ impl<'a> Ctx<'a> {
     pub fn tile_origin(&self, tile: &RenderTile) -> [f64; 2] {
         let s = self.tile_px(tile);
         [tile.canonical.x as f64 * s + tile.wrap as f64 * self.transform.world_size, tile.canonical.y as f64 * s]
+    }
+
+    /// Tile units (EXTENT) → CRS coordinates of a projected output, `None` for Mercator, and `BEND_PX`
+    /// in CRS units at the tile's zoom: in the copy of the tile nearest the projection's central
+    /// meridian (on the map), whatever the camera (it is for buckets, which outlive it).
+    pub fn tile_to_crs(&self, tile: &RenderTile) -> Option<(impl Fn([f64; 2]) -> [f64; 2] + use<'a>, f64)> {
+        let warp = self.transform.warp()?;
+        let n = (1u64 << tile.canonical.z) as f64;
+        let (x, y) = (tile.canonical.x as f64, tile.canonical.y as f64);
+        let shift = warp.central_x().map_or(0.0, |c| (c - (x + 0.5) / n).round());
+        let project = move |p: [f64; 2]| warp.world_to_crs([(x + p[0] / EXTENT) / n + shift, (y + p[1] / EXTENT) / n]);
+        Some((project, warp.css_pixel(tile.overscaled_z as f64) * BEND_PX))
     }
 
     /// Tile units (EXTENT) → world CSS pixels.

@@ -3170,6 +3170,46 @@ mod tests {
     }
 
     #[test]
+    fn projected_lines_curve_near_the_antipode() {
+        // In ESRI:54032 the 15th parallel east of 120°E bends around the rim: a segment straight in
+        // Mercator (as tiles simplify it) follows its projected curve, not chords across the rim.
+        let style = r##"{"version":8,"sources":{"g":{"type":"geojson","data":{"type":"LineString","coordinates":[[120,15],[179,15]]}}},
+            "layers":[{"id":"l","type":"line","source":"g","paint":{"line-color":"#00f","line-width":2}}]}"##;
+        let crs = test_crs::projected("Azimuthal Equidistant", test_crs::WGS84, &[]);
+        let (n, e) = (512usize, 20_020_000.0);
+        let view = reproject::ProjectedView {
+            projjson: crs.clone(),
+            bbox: [-e, -e, e, e],
+            bearing: 0.0,
+            width: n as u32,
+            height: n as u32,
+            pixel_ratio: 1.0,
+            margin: 0,
+            tiled: false,
+        };
+        let mut r = Renderer::new(style, View::tile(0, 0, 0, 512)).unwrap();
+        r.set_projected_view(&view).unwrap();
+        assert!(r.needs().is_empty());
+        let rgba = r.render().unwrap();
+        let p = projection::Projection::parse(&crs).unwrap();
+        let curve: Vec<[f64; 2]> = (0..=5900)
+            .map(|i| p.forward(120.0 + i as f64 / 100.0, 15.0))
+            .map(|[x, y]| [(x + e) / (2.0 * e) * n as f64, (e - y) / (2.0 * e) * n as f64])
+            .collect();
+        let blue: Vec<(usize, usize)> =
+            (0..n * n).map(|i| (i % n, i / n)).filter(|&(x, y)| rgba[(y * n + x) * 4 + 3] > 128).collect();
+        assert!(blue.len() > 100, "{blue:?}");
+        let off = |(x, y): (usize, usize)| {
+            curve.iter().map(|c| (c[0] - x as f64 - 0.5).hypot(c[1] - y as f64 - 0.5)).fold(f64::MAX, f64::min)
+        };
+        assert!(
+            blue.iter().all(|&q| off(q) < 2.5),
+            "{:?}",
+            blue.iter().map(|&q| (q, off(q))).filter(|v| v.1 >= 2.5).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn projected_lines_to_the_antipode_stop_at_the_edge() {
         // An ellipsoidal azimuthal equidistant (ESRI:54032) maps the last 0.6° of the equator before
         // the antipode onto a quarter of its outline: the equator (vertices every degree, like

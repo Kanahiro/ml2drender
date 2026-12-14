@@ -121,6 +121,16 @@ impl Transform {
         self.warp.is_some()
     }
 
+    /// The projected output's mapping (`reprojected`).
+    pub fn warp(&self) -> Option<&crate::reproject::Warp> {
+        self.warp.as_deref()
+    }
+
+    /// `Warp::crs_key` of a projected output.
+    pub fn crs_key(&self) -> Option<u64> {
+        self.warp.as_ref().map(|w| w.crs_key)
+    }
+
     /// Mercator coordinates (world = 1) of each output pixel center of a projected output.
     pub fn pixel_world(&self) -> Option<&[[f64; 2]]> {
         self.warp.as_ref().map(|w| w.pixel_world())

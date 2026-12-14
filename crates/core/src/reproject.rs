@@ -250,6 +250,8 @@ const MAX_PICTURE_AREA: f64 = 16.0;
 #[derive(Debug)]
 pub struct Warp {
     proj: Projection,
+    /// A hash of the CRS (its PROJJSON), for caches of what depends on the projection alone.
+    pub crs_key: u64,
     bbox: [f64; 4],
     /// (sin, cos) of the turn of a bearing, from the pixels of `bbox` to the output's (as
     /// `Transform`'s for a Mercator camera).
@@ -316,6 +318,12 @@ impl Warp {
         let css_size = [size[0] as f64 / view.pixel_ratio, size[1] as f64 / view.pixel_ratio];
         let mut warp = Warp {
             proj,
+            crs_key: {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::hash::DefaultHasher::new();
+                view.projjson.hash(&mut h);
+                h.finish()
+            },
             bbox: b,
             turn: (view.bearing % 360.0 != 0.0).then_some((sin, cos)),
             size,
@@ -474,8 +482,17 @@ impl Warp {
     /// Mercator (world = 1) → output device pixel. Longitudes are not folded: past the
     /// antimeridian, points land beyond the edge of the map.
     pub fn world_to_screen(&self, p: [f64; 2]) -> [f64; 2] {
-        let lat = tile::mercator_lat(p[1]);
-        self.crs_to_screen(self.proj.forward_continuous(p[0] * 360.0 - 180.0, lat))
+        self.crs_to_screen(self.world_to_crs(p))
+    }
+
+    /// CRS units of a CSS pixel at `zoom`, as the view's zoom reads them (OGC scale denominators).
+    pub fn css_pixel(&self, zoom: f64) -> f64 {
+        self.proj.units_per_turn() / (512.0 * 2f64.powf(zoom))
+    }
+
+    /// Mercator (world = 1) → CRS coordinates, unfolded like `world_to_screen`.
+    pub fn world_to_crs(&self, p: [f64; 2]) -> [f64; 2] {
+        self.proj.forward_continuous(p[0] * 360.0 - 180.0, tile::mercator_lat(p[1]))
     }
 
     /// CRS coordinates → output device pixel.
@@ -529,7 +546,8 @@ impl Warp {
 
     /// Geometry in Mercator coordinates (world = 1) in this view's output scaled to `extent` (margins
     /// excluded): clipped to the projection's side of its antimeridian, split into segments up to
-    /// `segment` long so that they curve, projected, then clipped to the output with `buffer` around.
+    /// `segment` long and more where they curve (`render::densify`), projected, then clipped to the
+    /// output with `buffer` around.
     /// Lines end where they leave the projection's domain (e.g. a geostationary view's far side), and
     /// polygons follow its edge from where they leave to where they come back (see `rejoin`).
     pub(crate) fn project(
@@ -560,6 +578,10 @@ impl Warp {
                 }
             }
         }
+        // `render::BEND_PX` in CRS units of the output's device pixels.
+        let b = self.bbox;
+        let tol =
+            ((b[2] - b[0]) / self.size[0] as f64).min((b[3] - b[1]) / self.size[1] as f64) * crate::render::BEND_PX;
         // Output pixels, as `world_to_screen`.
         let mut projected: Vec<Vec<[f64; 2]>> = Vec::new();
         match ty {
@@ -567,14 +589,16 @@ impl Warp {
             GeomType::LineString => {
                 for line in &geom {
                     projected.extend(
-                        self.visible_runs(&crate::render::densify(line, segment), false).into_iter().map(|r| r.points),
+                        self.visible_runs(&crate::render::densify(line, segment, tol, |p| self.world_to_crs(p)), false)
+                            .into_iter()
+                            .map(|r| r.points),
                     );
                 }
             }
             GeomType::Polygon => {
                 let (mut runs, mut hidden) = (Vec::new(), Vec::new());
                 for ring in &geom {
-                    let ring = crate::render::densify(ring, segment);
+                    let ring = crate::render::densify(ring, segment, tol, |p| self.world_to_crs(p));
                     let mut parts = self.visible_runs(&ring, true);
                     match parts.as_slice() {
                         [] => hidden.push(ring),
