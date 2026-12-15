@@ -590,7 +590,7 @@ impl LineBucket {
                 _ => None,
             };
             let (join, cap) = (l("line-join"), l("line-cap"));
-            for line in super::drawn_geometry(ctx, &tf.tile, &f.geometry, true).iter() {
+            for line in super::drawn_geometry(ctx, &tf.tile, &f.geometry).iter() {
                 b.add_line(
                     line,
                     f.ty == GeomType::Polygon,

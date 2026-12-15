@@ -613,19 +613,16 @@ impl Warp {
             GeomType::LineString => {
                 for line in &geom {
                     projected.extend(
-                        self.visible_runs(
-                            &crate::render::densify(line, segment, tol, false, |p| self.world_to_crs(p)),
-                            false,
-                        )
-                        .into_iter()
-                        .map(|r| r.points),
+                        self.visible_runs(&crate::render::densify(line, segment, tol, |p| self.world_to_crs(p)), false)
+                            .into_iter()
+                            .map(|r| r.points),
                     );
                 }
             }
             GeomType::Polygon => {
                 let (mut runs, mut hidden) = (Vec::new(), Vec::new());
                 for ring in &geom {
-                    let ring = crate::render::densify(ring, segment, tol, false, |p| self.world_to_crs(p));
+                    let ring = crate::render::densify(ring, segment, tol, |p| self.world_to_crs(p));
                     let mut parts = self.visible_runs(&ring, true);
                     match parts.as_slice() {
                         [] => hidden.push(ring),

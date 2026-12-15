@@ -40,16 +40,10 @@ fn mid(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
 
 /// `line` with segments longer than `max` split evenly, then halved while the midpoint projected
 /// with `project` is more than `tol` (projected units) off the middle of the projected chord, or off
-/// the map (NaN) between ends on it. Segments with an end off the map are not split: the map's edge
-/// cuts there. With `to_edge`, such a segment gets a point at the edge (the last on the map, by
-/// bisection), so that what is drawn of it, which ends at its last point on the map, reaches the edge.
-pub fn densify(
-    line: &[[f64; 2]],
-    max: f64,
-    tol: f64,
-    to_edge: bool,
-    project: impl Fn([f64; 2]) -> [f64; 2],
-) -> Vec<[f64; 2]> {
+/// the map (NaN) between ends on it. A segment with an end off the map gets a point at the map's edge
+/// (the last on the map, by bisection), so that what is drawn of it, which ends at its last point on
+/// the map, reaches the edge.
+pub fn densify(line: &[[f64; 2]], max: f64, tol: f64, project: impl Fn([f64; 2]) -> [f64; 2]) -> Vec<[f64; 2]> {
     type P = ([f64; 2], [f64; 2]);
     fn bend(a: P, b: P, depth: u32, tol: f64, project: &impl Fn([f64; 2]) -> [f64; 2], out: &mut Vec<[f64; 2]>) {
         let m = mid(a.0, b.0);
@@ -68,7 +62,7 @@ pub fn densify(
     let mut push = |p: [f64; 2], out: &mut Vec<[f64; 2]>| {
         let q = (p, project(p));
         match prev {
-            Some(a) if to_edge && a.1[0].is_finite() != q.1[0].is_finite() => {
+            Some(a) if a.1[0].is_finite() != q.1[0].is_finite() => {
                 let (mut on, mut off) = if a.1[0].is_finite() { (a, q.0) } else { (q, a.0) };
                 for _ in 0..EDGE_STEPS {
                     let m = mid(on.0, off);
@@ -162,18 +156,16 @@ fn subdivide(points: &mut Vec<[f64; 2]>, triangles: &[usize], max: f64) -> Vec<u
     out
 }
 
-/// A feature's lines or rings in `tile` as drawn with `ctx`: split for a projected output. Lines
-/// (`to_edge`) get a point on the map's edge where they leave it (see `densify`); rings that leave
-/// it follow the edge instead (`edge_triangles`).
+/// A feature's lines or rings in `tile` as drawn with `ctx`: split for a projected output (see
+/// `densify`). Rings that leave the map follow its edge (`edge_triangles`).
 pub fn drawn_geometry<'a>(
     ctx: &Ctx,
     tile: &RenderTile,
     geometry: &'a [Vec<[f64; 2]>],
-    to_edge: bool,
 ) -> std::borrow::Cow<'a, [Vec<[f64; 2]>]> {
     match ctx.tile_to_crs(tile) {
         Some((project, tol)) => {
-            geometry.iter().map(|l| densify(l, PROJECTED_SEGMENT, tol, to_edge, &project)).collect::<Vec<_>>().into()
+            geometry.iter().map(|l| densify(l, PROJECTED_SEGMENT, tol, &project)).collect::<Vec<_>>().into()
         }
         None => geometry.into(),
     }
@@ -284,7 +276,7 @@ impl FillBucket {
             // MapLibre fills any geometry as rings (a line too); points have no area.
             .filter(|(_, f)| f.ty != GeomType::Point)
             .map(|(i, f)| {
-                let rings = drawn_geometry(ctx, &tf.tile, &f.geometry, false);
+                let rings = drawn_geometry(ctx, &tf.tile, &f.geometry);
                 let polygons = classify_ring_indices(&rings, 500)
                     .into_iter()
                     .map(|polygon| {
