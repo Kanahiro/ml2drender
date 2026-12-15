@@ -1,7 +1,8 @@
 //! Runs maplibre-gl-js render tests (fixtures/render) and reports pass rates.
 
 use crate::{Tally, find_files, read_json};
-use ml2drender::{Renderer, View};
+use ml2drender::reproject::ProjectedView;
+use ml2drender::{Projection, Renderer, View};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -68,9 +69,12 @@ pub fn run(root: &Path, filter: Option<&str>) {
         }
     }
 
+    let projected = run_projected(filter, &assets, &out_dir, &mut results);
+
     let mut md = format!(
-        "## Render tests\n\n{}\n\n| layer type | pass | fail | skip | pass rate (excl. skip) |\n|---|---|---|---|---|\n",
-        overall.line()
+        "## Render tests\n\n{}\n\nProjected views (snapshots in crates/cli/tests/projected): {}\n\n| layer type | pass | fail | skip | pass rate (excl. skip) |\n|---|---|---|---|---|\n",
+        overall.line(),
+        projected.line()
     );
     for (t, tally) in &by_layer {
         md += &tally.row(t);
@@ -124,7 +128,7 @@ fn compare_one(dir: &Path, style: &Value, assets: &Path, out_dir: &Path, hash: &
     };
     let max_zoom = t["maxZoom"].as_f64();
     let cross_source = t["crossSourceCollisions"].as_bool().unwrap_or(true);
-    let rgba = match render(style, view, max_zoom, cross_source, assets) {
+    let rgba = match render(style, view, None, max_zoom, cross_source, assets) {
         Ok(rgba) => rgba,
         Err(e) => return Outcome::Fail(e),
     };
@@ -136,14 +140,7 @@ fn compare_one(dir: &Path, style: &Value, assets: &Path, out_dir: &Path, hash: &
     let w = t["reportWidth"].as_u64().map_or(cw, |v| v as usize).min(cw);
     let h = t["reportHeight"].as_u64().map_or(ch, |v| v as usize).min(ch);
     let rgba: Vec<u8> = (ch - h..ch).flat_map(|y| rgba[(y * cw) * 4..(y * cw + w) * 4].to_vec()).collect();
-    *hash = Some({
-        use std::hash::{Hash, Hasher};
-        // SipHash with fixed keys: stable across runs and builds of the same toolchain.
-        #[allow(deprecated)]
-        let mut h = std::hash::SipHasher::new();
-        rgba.hash(&mut h);
-        format!("{:016x}", h.finish())
-    });
+    *hash = Some(hash_rgba(&rgba));
 
     // Like upstream: compare against every expected*.png, keep the closest.
     let mut best: Option<(f64, Vec<u8>, Vec<u8>)> = None;
@@ -169,22 +166,123 @@ fn compare_one(dir: &Path, style: &Value, assets: &Path, out_dir: &Path, hash: &
     if diff <= allowed {
         return Outcome::Pass(diff);
     }
+    write_report(out_dir, w, h, &rgba, &expected, &diff_img);
+    Outcome::Fail(format!("diff {diff:.5} > allowed {allowed}"))
+}
+
+fn write_report(out_dir: &Path, w: usize, h: usize, actual: &[u8], expected: &[u8], diff: &[u8]) {
     fs::create_dir_all(out_dir).unwrap();
-    for (name, img) in [("actual.png", &rgba), ("expected.png", &expected), ("diff.png", &diff_img)] {
+    for (name, img) in [("actual.png", actual), ("expected.png", expected), ("diff.png", diff)] {
         encode_png(&out_dir.join(name), w, h, img);
     }
-    Outcome::Fail(format!("diff {diff:.5} > allowed {allowed}"))
+}
+
+/// SipHash with fixed keys: stable across runs and builds of the same toolchain.
+fn hash_rgba(rgba: &[u8]) -> String {
+    use std::hash::{Hash, Hasher};
+    #[allow(deprecated)]
+    let mut h = std::hash::SipHasher::new();
+    rgba.hash(&mut h);
+    format!("{:016x}", h.finish())
+}
+
+/// Our own tests of projected views (no upstream render test has one): `tests/projected/style.json`
+/// drawn in each CRS of `cases.json`, compared with the snapshot `<name>.png` like the render tests
+/// (made by this renderer, so they catch changes, not errors). `UPDATE_SNAPSHOTS=1` rewrites those
+/// that differ at all.
+fn run_projected(filter: Option<&str>, assets: &Path, out_dir: &Path, results: &mut Vec<Value>) -> Tally {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/projected");
+    let style = read_json(&dir.join("style.json"));
+    let update = std::env::var_os("UPDATE_SNAPSHOTS").is_some();
+    let mut tally = Tally::default();
+    for case in read_json(&dir.join("cases.json")).as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let id = format!("projected/{name}");
+        if filter.is_some_and(|f| !id.contains(f)) {
+            continue;
+        }
+        let snapshot = dir.join(format!("{name}.png"));
+        let (status, detail, hash) = match projected_one(&style, case, assets, &snapshot, update, &out_dir.join(&id)) {
+            Ok((hash, None)) => ("pass", Value::Null, Some(hash)),
+            Ok((hash, Some(e))) => ("fail", json!(e), Some(hash)),
+            Err(e) => ("fail", json!(e), None),
+        };
+        if status == "fail" {
+            eprintln!("{id}: {detail}");
+        }
+        tally.add(status);
+        results.push(json!({"id": id, "status": status, "detail": detail, "hash": hash}));
+    }
+    tally
+}
+
+/// The hash of the render, and why it does not match the snapshot.
+fn projected_one(
+    style: &Value,
+    case: &Value,
+    assets: &Path,
+    snapshot: &Path,
+    update: bool,
+    out_dir: &Path,
+) -> Result<(String, Option<String>), String> {
+    let num = |v: &Value| v.as_f64().ok_or_else(|| format!("not a number: {v}"));
+    let projjson = case["projjson"].to_string();
+    let (width, height) = (num(&case["width"])? as u32, num(&case["height"])? as u32);
+    // `extent` CRS units across the output, centered on `center` (longitude, latitude).
+    let [x, y] = Projection::parse(&projjson)
+        .map_err(|e| e.to_string())?
+        .forward(num(&case["center"][0])?, num(&case["center"][1])?);
+    let half = [num(&case["extent"])? / 2.0, num(&case["extent"])? * height as f64 / width as f64 / 2.0];
+    let view = ProjectedView {
+        projjson,
+        bbox: [x - half[0], y - half[1], x + half[0], y + half[1]],
+        bearing: case["bearing"].as_f64().unwrap_or(0.0),
+        width,
+        height,
+        pixel_ratio: case["pixelRatio"].as_f64().unwrap_or(1.0),
+        margin: 0,
+        tiled: false,
+    };
+    let (w, h) =
+        ((width as f64 * view.pixel_ratio).round() as usize, (height as f64 * view.pixel_ratio).round() as usize);
+    let rgba = render(style, View::tile(0, 0, 0, 512), Some(&view), None, true, assets)?;
+    let hash = hash_rgba(&rgba);
+    let expected = decode_png(snapshot).filter(|&(ew, eh, _)| (ew, eh) == (w, h)).map(|(_, _, px)| px);
+    if expected.as_ref() == Some(&rgba) {
+        return Ok((hash, None));
+    }
+    if update {
+        encode_png(snapshot, w, h, &rgba);
+        return Ok((hash, None));
+    }
+    let Some(expected) = expected else {
+        return Ok((hash, Some(format!("no {w}x{h} snapshot (UPDATE_SNAPSHOTS=1 to write it)"))));
+    };
+    // The render tests' defaults: libm differs across systems (e.g. glibc versions) in the last bits,
+    // which can move an edge pixel's coverage by a few levels.
+    let (threshold, allowed) = (0.1285, 0.00025);
+    let mut diff = vec![0; w * h * 4];
+    let n = crate::pixelmatch::pixelmatch(&rgba, &expected, &mut diff, w, h, threshold);
+    if n as f64 / (w * h) as f64 <= allowed {
+        return Ok((hash, None));
+    }
+    write_report(out_dir, w, h, &rgba, &expected, &diff);
+    Ok((hash, Some(format!("{n} pixels differ from the snapshot (UPDATE_SNAPSHOTS=1 to accept)"))))
 }
 
 /// The host loop: answer `needs()` from the local assets until it is empty, then render.
 fn render(
     style: &Value,
     view: View,
+    projected: Option<&ProjectedView>,
     max_zoom: Option<f64>,
     cross_source_collisions: bool,
     assets: &Path,
 ) -> Result<Vec<u8>, String> {
     let mut r = Renderer::new(&style.to_string(), view).map_err(|e| e.to_string())?;
+    if let Some(p) = projected {
+        r.set_projected_view(p).map_err(|e| e.to_string())?;
+    }
     r.set_cross_source_collisions(cross_source_collisions);
     if let Some(z) = max_zoom {
         r.set_max_zoom(z);

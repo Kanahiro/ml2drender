@@ -362,9 +362,11 @@ impl Warp {
         // wherever they are. A local scale would change across the view and seam neighboring tiles.
         let zoom = (warp.proj.units_per_turn() / (512.0 * (ux * uy).sqrt() * view.pixel_ratio)).log2();
         let zoom = zoom.max(tile::MIN_ZOOM);
-        // The nodes' box along the axes of the Mercator view, which has the view's bearing.
+        // The box of the pixels, which are what is read of the picture, along the axes of the Mercator
+        // view, which has the view's bearing.
+        warp.nodes = nodes;
         let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
-        for n in nodes.iter().filter(|n| n[0].is_finite()) {
+        for n in warp.pixel_world().iter().filter(|n| n[0].is_finite()) {
             let r = [n[0] * cos - n[1] * sin, n[0] * sin + n[1] * cos];
             (x0, y0, x1, y1) = (x0.min(r[0]), y0.min(r[1]), x1.max(r[0]), y1.max(r[1]));
         }
@@ -389,7 +391,6 @@ impl Warp {
             margin: 0,
             tiled: false,
         };
-        warp.nodes = nodes;
         Ok((warp, Some(mercator)))
     }
 
@@ -678,7 +679,7 @@ impl Warp {
     /// `outside`.
     fn edge_between(&self, mut inside: [f64; 2], mut outside: [f64; 2]) -> [f64; 2] {
         let mut s = self.on_map(inside).unwrap_or([f64::NAN; 2]);
-        for _ in 0..30 {
+        for _ in 0..crate::render::EDGE_STEPS {
             let mid = [(inside[0] + outside[0]) / 2.0, (inside[1] + outside[1]) / 2.0];
             match self.on_map(mid) {
                 Some(p) => (inside, s) = (mid, p),
@@ -808,14 +809,15 @@ impl Warp {
     }
 
     /// Draws the Mercator picture `src` (rendered with `t`) over `dst` inside the margin, which is
-    /// cropped, then clears `src`.
+    /// cropped, then clears `src`. Rasters and DEMs are drawn moved by their pixel alignment
+    /// (`aligned_offset`), so they are read there.
     pub fn composite(&self, src: &mut Target, t: &Transform, dst: &mut Target) {
-        let ws = t.world_size;
+        let (ws, off) = (t.world_size, t.aligned_offset());
         for (i, m) in self.inner_pixels() {
             if m[0].is_nan() {
                 continue;
             }
-            let [sx, sy] = t.world_to_screen([m[0] * ws, m[1] * ws]);
+            let [sx, sy] = t.world_to_screen([m[0] * ws + off[0], m[1] * ws + off[1]]);
             let px = sample(src, sx - 0.5, sy - 0.5);
             if px != [0.0; 4] {
                 dst.blend(i, px);
@@ -1176,7 +1178,7 @@ mod tests {
         };
         let (warp, mercator) = Warp::new(&polar).unwrap();
         let m = mercator.unwrap();
-        let t = Transform::new(m.center, m.zoom, m.bearing, m.width as f64, m.height as f64, m.pixel_ratio);
+        let t = Transform::unconstrained(m.center, m.zoom, m.bearing, m.width as f64, m.height as f64, m.pixel_ratio);
         for n in warp.pixel_world() {
             let s = t.world_to_screen([n[0] * t.world_size, n[1] * t.world_size]);
             assert!(
