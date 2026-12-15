@@ -553,14 +553,33 @@ impl Warp {
     pub(crate) fn project(
         &self,
         ty: mvt::GeomType,
-        mut geom: Vec<Vec<[f64; 2]>>,
+        geom: Vec<Vec<[f64; 2]>>,
         segment: f64,
         extent: f64,
         buffer: f64,
     ) -> Vec<Vec<[i32; 2]>> {
-        use mvt::{GeomType, clip_axis};
+        use mvt::clip_axis;
         let m = self.margin as f64;
         let scale = [extent / (self.size[0] as f64 - 2.0 * m), extent / (self.size[1] as f64 - 2.0 * m)];
+        let mut projected = self.project_screen(ty, geom, segment);
+        for r in &mut projected {
+            for p in r.iter_mut() {
+                *p = [(p[0] - m) * scale[0], (p[1] - m) * scale[1]];
+            }
+        }
+        let clipped =
+            clip_axis(&clip_axis(&projected, ty, -buffer, extent + buffer, 0), ty, -buffer, extent + buffer, 1);
+        clipped.iter().map(|r| r.iter().map(|p| [p[0].round() as i32, p[1].round() as i32]).collect()).collect()
+    }
+
+    /// `project` in output device pixels (margins included), unclipped.
+    pub(crate) fn project_screen(
+        &self,
+        ty: mvt::GeomType,
+        mut geom: Vec<Vec<[f64; 2]>>,
+        segment: f64,
+    ) -> Vec<Vec<[f64; 2]>> {
+        use mvt::{GeomType, clip_axis};
         if let Some(c) = self.central_x {
             let cut = geom.iter().flatten().any(|p| (p[0] - c).abs() > 0.5);
             geom = clip_axis(&geom, ty, c - 0.5, c + 0.5, 0);
@@ -570,12 +589,15 @@ impl Warp {
             // different points, would leave slivers that readers' earcut triangulates into gaps.
             if cut && ty == GeomType::Polygon {
                 geom = crate::union(geom).into_iter().flatten().collect();
-                // The union rounds coordinates, some past the cut: `on_map` would take those for
-                // leaving the map, and `rejoin` would walk an outline the antimeridian of a polar
-                // projection (a slit through the map) is not part of.
-                for p in geom.iter_mut().flatten() {
-                    p[0] = p[0].clamp(c - 0.5, c + 0.5);
-                }
+            }
+            // Points on the antimeridian, a hair inside it: its two sides can project to the same line
+            // (e.g. from an azimuthal projection's pole to its rim), where `rejoin` would take a ring
+            // leaving the map on one side and entering on the other for one coming back to itself.
+            // The union also rounds coordinates, some past the cut: `on_map` would take those for
+            // leaving the map, and `rejoin` would walk an outline the antimeridian of a polar
+            // projection (a slit through the map) is not part of.
+            for p in geom.iter_mut().flatten() {
+                p[0] = p[0].clamp(c - 0.5 + 1e-9, c + 0.5 - 1e-9);
             }
         }
         // `render::BEND_PX` in CRS units of the output's device pixels.
@@ -614,14 +636,7 @@ impl Warp {
         if ty == GeomType::Polygon {
             projected = mvt_order(projected);
         }
-        for r in &mut projected {
-            for p in r.iter_mut() {
-                *p = [(p[0] - m) * scale[0], (p[1] - m) * scale[1]];
-            }
-        }
-        let clipped =
-            clip_axis(&clip_axis(&projected, ty, -buffer, extent + buffer, 0), ty, -buffer, extent + buffer, 1);
-        clipped.iter().map(|r| r.iter().map(|p| [p[0].round() as i32, p[1].round() as i32]).collect()).collect()
+        projected
     }
 
     /// The parts of `line` (Mercator) on the map, in output pixels, each starting and ending on the
@@ -988,6 +1003,34 @@ mod tests {
             r.windows(2).map(|w| w[0][0] as i64 * w[1][1] as i64 - w[1][0] as i64 * w[0][1] as i64).sum::<i64>()
         };
         assert_eq!(rings.iter().map(|r| area(r).signum()).collect::<Vec<_>>(), [1, -1], "{rings:?}");
+    }
+
+    #[test]
+    fn a_world_across_the_seam_of_an_azimuthal_projection_stays_whole() {
+        // ESRI:54032 maps both sides of the antimeridian onto one line from the pole to the rim. A
+        // world ring past it (a tile's buffer), cut there, enters and leaves the map at the same
+        // points: joined along the outline, it still fills the disk.
+        let e = 19_692_938.8;
+        let view = ProjectedView {
+            projjson: test_crs::projected("Azimuthal Equidistant", test_crs::WGS84, &[]),
+            bbox: [-e, -e, e, e],
+            bearing: 0.0,
+            width: 512,
+            height: 512,
+            pixel_ratio: 1.0,
+            margin: 0,
+            tiled: true,
+        };
+        let (warp, _) = Warp::new(&view).unwrap();
+        let m = |lng: f64, lat: f64| [tile::mercator_x(lng), tile::mercator_y(lat)];
+        let ring = vec![m(-185.6, -85.0), m(-185.6, 85.0), m(185.6, 85.0), m(185.6, -85.0), m(-185.6, -85.0)];
+        let rings = warp.project(mvt::GeomType::Polygon, vec![ring], 1.0 / 32.0, 4096.0, 128.0);
+        let area = |r: &[[i32; 2]]| {
+            r.windows(2).map(|w| w[0][0] as i64 * w[1][1] as i64 - w[1][0] as i64 * w[0][1] as i64).sum::<i64>() / 2
+        };
+        // The disk (radius ~2084 extent units, π r² ≈ 13.6M) but for the polar caps past 85°.
+        let total: i64 = rings.iter().map(|r| area(r)).sum();
+        assert!(total > 13_000_000, "{total}: {:?}", rings.iter().map(|r| (r.len(), area(r))).collect::<Vec<_>>());
     }
 
     #[test]

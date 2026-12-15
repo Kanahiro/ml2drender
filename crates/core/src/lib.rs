@@ -3210,6 +3210,56 @@ mod tests {
     }
 
     #[test]
+    fn projected_world_fill_covers_the_disk() {
+        // A polygon over the whole world (an ocean), whose tile reaches into the buffer past the
+        // antimeridian, fills a disk-shaped map to its edge: in ESRI:54032 that edge is around the
+        // antipode, where tile triangles spread around the rim; in geos part of the tile's buffer
+        // edge is on the map between ends off it.
+        let style = r##"{"version":8,"sources":{"g":{"type":"geojson","data":{"type":"Polygon","coordinates":[[[-180,-89.9],[180,-89.9],[180,89.9],[-180,89.9],[-180,-89.9]]]}}},
+            "layers":[{"id":"f","type":"fill","source":"g","paint":{"fill-color":"#00f","fill-antialias":false}}]}"##;
+        let geos = test_crs::projected(
+            "Geostationary Satellite (Sweep Y)",
+            test_crs::WGS84,
+            &[("Longitude of natural origin", 140.7), ("Satellite Height", 35785863.0)],
+        );
+        let aeqd = test_crs::projected("Azimuthal Equidistant", test_crs::WGS84, &[]);
+        for (crs, e) in [(aeqd, 20_020_000.0), (geos, 5_600_000.0)] {
+            let n = 256usize;
+            let view = reproject::ProjectedView {
+                projjson: crs.clone(),
+                bbox: [-e, -e, e, e],
+                bearing: 0.0,
+                width: n as u32,
+                height: n as u32,
+                pixel_ratio: 1.0,
+                margin: 0,
+                tiled: false,
+            };
+            let mut r = Renderer::new(style, View::tile(0, 0, 0, 512)).unwrap();
+            r.set_projected_view(&view).unwrap();
+            assert!(r.needs().is_empty());
+            let rgba = r.render().unwrap();
+            let p = projection::Projection::parse(&crs).unwrap();
+            let radius = (-180..180)
+                .flat_map(|lon| (-90..=90).map(move |lat| (lon, lat)))
+                .map(|(lon, lat)| p.forward(lon as f64, lat as f64))
+                .filter(|q| q[0].is_finite())
+                .map(|q| q[0].hypot(q[1]))
+                .fold(0.0, f64::max);
+            let r = radius / (2.0 * e) * n as f64;
+            // Points on the map, but not in the polar caps past the tiles' latitudes.
+            let missing: Vec<(usize, usize)> = (-360..360)
+                .flat_map(|lon| (-168..=168).map(move |lat| (lon as f64 / 2.0, lat as f64 / 2.0)))
+                .map(|(lon, lat)| p.forward(lon, lat))
+                .filter(|q| q[0].is_finite() && q[0].hypot(q[1]) / (2.0 * e) * (n as f64) < r - 2.0)
+                .map(|q| (((q[0] + e) / (2.0 * e) * n as f64) as usize, ((e - q[1]) / (2.0 * e) * n as f64) as usize))
+                .filter(|&(x, y)| rgba[(y * n + x) * 4 + 3] < 255)
+                .collect();
+            assert!(missing.is_empty(), "{e}: {} missing, e.g. {:?}", missing.len(), &missing[..missing.len().min(8)]);
+        }
+    }
+
+    #[test]
     fn projected_lines_to_the_antipode_stop_at_the_edge() {
         // An ellipsoidal azimuthal equidistant (ESRI:54032) maps the last 0.6° of the equator before
         // the antipode onto a quarter of its outline: the equator (vertices every degree, like
