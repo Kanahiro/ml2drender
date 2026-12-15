@@ -1,0 +1,579 @@
+{
+  "version": 8,
+  "metadata": {
+    "attribution": "Bathymetry: GEBCO (public domain). Raster tile, vector tile, sprite, glyphs and places: maplibre-gl-js render test assets (BSD-3)."
+  },
+  "sprite": "local://sprites/sprite",
+  "glyphs": "local://glyphs/{fontstack}/{range}.pbf",
+  "sources": {
+    "checkerboard": {
+      "type": "raster",
+      "tiles": [
+        "local://tiles/checkerboard.png"
+      ],
+      "maxzoom": 1,
+      "tileSize": 128
+    },
+    "gebco": {
+      "type": "raster-dem",
+      "tiles": [
+        "local://tiles/gebco/{z}-{x}-{y}.terrain.webp"
+      ],
+      "maxzoom": 1,
+      "tileSize": 256
+    },
+    "world": {
+      "type": "vector",
+      "tiles": [
+        "local://tiles/{z}-{x}-{y}.mvt"
+      ],
+      "maxzoom": 0
+    },
+    "graticule": {
+      "type": "geojson",
+      "data": {
+        "type": "FeatureCollection",
+        "features": [
+          {
+            "type": "Feature",
+            "properties": {
+              "name": "60°S"
+            },
+            "geometry": {
+              "type": "LineString",
+              "coordinates": [
+                [
+                  -180,
+                  -60
+                ],
+                [
+                  180,
+                  -60
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "name": "30°S"
+            },
+            "geometry": {
+              "type": "LineString",
+              "coordinates": [
+                [
+                  -180,
+                  -30
+                ],
+                [
+                  180,
+                  -30
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "name": "0°"
+            },
+            "geometry": {
+              "type": "LineString",
+              "coordinates": [
+                [
+                  -180,
+                  0
+                ],
+                [
+                  180,
+                  0
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "name": "30°N"
+            },
+            "geometry": {
+              "type": "LineString",
+              "coordinates": [
+                [
+                  -180,
+                  30
+                ],
+                [
+                  180,
+                  30
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "name": "60°N"
+            },
+            "geometry": {
+              "type": "LineString",
+              "coordinates": [
+                [
+                  -180,
+                  60
+                ],
+                [
+                  180,
+                  60
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "name": "180°W"
+            },
+            "geometry": {
+              "type": "LineString",
+              "coordinates": [
+                [
+                  -180,
+                  -85
+                ],
+                [
+                  -180,
+                  85
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "name": "150°W"
+            },
+            "geometry": {
+              "type": "LineString",
+              "coordinates": [
+                [
+                  -150,
+                  -85
+                ],
+                [
+                  -150,
+                  85
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "name": "120°W"
+            },
+            "geometry": {
+              "type": "LineString",
+              "coordinates": [
+                [
+                  -120,
+                  -85
+                ],
+                [
+                  -120,
+                  85
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "name": "90°W"
+            },
+            "geometry": {
+              "type": "LineString",
+              "coordinates": [
+                [
+                  -90,
+                  -85
+                ],
+                [
+                  -90,
+                  85
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "name": "60°W"
+            },
+            "geometry": {
+              "type": "LineString",
+              "coordinates": [
+                [
+                  -60,
+                  -85
+                ],
+                [
+                  -60,
+                  85
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "name": "30°W"
+            },
+            "geometry": {
+              "type": "LineString",
+              "coordinates": [
+                [
+                  -30,
+                  -85
+                ],
+                [
+                  -30,
+                  85
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "name": "0°"
+            },
+            "geometry": {
+              "type": "LineString",
+              "coordinates": [
+                [
+                  0,
+                  -85
+                ],
+                [
+                  0,
+                  85
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "name": "30°E"
+            },
+            "geometry": {
+              "type": "LineString",
+              "coordinates": [
+                [
+                  30,
+                  -85
+                ],
+                [
+                  30,
+                  85
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "name": "60°E"
+            },
+            "geometry": {
+              "type": "LineString",
+              "coordinates": [
+                [
+                  60,
+                  -85
+                ],
+                [
+                  60,
+                  85
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "name": "90°E"
+            },
+            "geometry": {
+              "type": "LineString",
+              "coordinates": [
+                [
+                  90,
+                  -85
+                ],
+                [
+                  90,
+                  85
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "name": "120°E"
+            },
+            "geometry": {
+              "type": "LineString",
+              "coordinates": [
+                [
+                  120,
+                  -85
+                ],
+                [
+                  120,
+                  85
+                ]
+              ]
+            }
+          },
+          {
+            "type": "Feature",
+            "properties": {
+              "name": "150°E"
+            },
+            "geometry": {
+              "type": "LineString",
+              "coordinates": [
+                [
+                  150,
+                  -85
+                ],
+                [
+                  150,
+                  85
+                ]
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "places": {
+      "type": "geojson",
+      "data": "local://data/places.geojson"
+    }
+  },
+  "layers": [
+    {
+      "id": "background",
+      "type": "background",
+      "paint": {
+        "background-color": "#dfe7ee"
+      }
+    },
+    {
+      "id": "checkerboard",
+      "type": "raster",
+      "source": "checkerboard",
+      "paint": {
+        "raster-opacity": 0.15
+      }
+    },
+    {
+      "id": "hillshade",
+      "type": "hillshade",
+      "source": "gebco",
+      "paint": {
+        "hillshade-exaggeration": 0.8,
+        "hillshade-shadow-color": "#3a5a80"
+      }
+    },
+    {
+      "id": "water",
+      "type": "fill",
+      "source": "world",
+      "source-layer": "water",
+      "paint": {
+        "fill-pattern": "wetland-noveg-13",
+        "fill-opacity": 0.5
+      }
+    },
+    {
+      "id": "snow",
+      "type": "fill",
+      "source": "world",
+      "source-layer": "landcover",
+      "filter": [
+        "==",
+        [
+          "get",
+          "class"
+        ],
+        "snow"
+      ],
+      "paint": {
+        "fill-color": "#ffffff",
+        "fill-opacity": 0.7
+      }
+    },
+    {
+      "id": "admin-other",
+      "type": "line",
+      "source": "world",
+      "source-layer": "admin",
+      "filter": [
+        "all",
+        [
+          ">",
+          [
+            "get",
+            "admin_level"
+          ],
+          2
+        ],
+        [
+          "==",
+          [
+            "get",
+            "maritime"
+          ],
+          0
+        ]
+      ],
+      "paint": {
+        "line-color": "#555",
+        "line-width": 0.8,
+        "line-dasharray": [
+          3,
+          2
+        ]
+      }
+    },
+    {
+      "id": "admin-country",
+      "type": "line",
+      "source": "world",
+      "source-layer": "admin",
+      "filter": [
+        "all",
+        [
+          "==",
+          [
+            "get",
+            "admin_level"
+          ],
+          2
+        ],
+        [
+          "==",
+          [
+            "get",
+            "maritime"
+          ],
+          0
+        ]
+      ],
+      "paint": {
+        "line-color": "#222",
+        "line-width": 1.2
+      }
+    },
+    {
+      "id": "graticule",
+      "type": "line",
+      "source": "graticule",
+      "paint": {
+        "line-color": "#1f5fa8",
+        "line-width": 1,
+        "line-opacity": 0.7
+      }
+    },
+    {
+      "id": "graticule-label",
+      "type": "symbol",
+      "source": "graticule",
+      "layout": {
+        "symbol-placement": "line",
+        "symbol-spacing": 200,
+        "text-field": [
+          "get",
+          "name"
+        ],
+        "text-font": [
+          "Open Sans Semibold",
+          "Arial Unicode MS Bold"
+        ],
+        "text-size": 10
+      },
+      "paint": {
+        "text-color": "#1f5fa8",
+        "text-halo-color": "#fff",
+        "text-halo-width": 1
+      }
+    },
+    {
+      "id": "places",
+      "type": "circle",
+      "source": "places",
+      "paint": {
+        "circle-radius": 3,
+        "circle-color": "#c0392b",
+        "circle-stroke-color": "#fff",
+        "circle-stroke-width": 1
+      }
+    },
+    {
+      "id": "waterfalls",
+      "type": "symbol",
+      "source": "places",
+      "filter": [
+        "==",
+        [
+          "get",
+          "featureclass"
+        ],
+        "waterfall"
+      ],
+      "layout": {
+        "icon-image": "water-12",
+        "icon-allow-overlap": true,
+        "icon-offset": [
+          0,
+          -11
+        ]
+      }
+    },
+    {
+      "id": "place-labels",
+      "type": "symbol",
+      "source": "places",
+      "layout": {
+        "text-field": [
+          "get",
+          "name"
+        ],
+        "text-font": [
+          "Open Sans Semibold",
+          "Arial Unicode MS Bold"
+        ],
+        "text-size": 10,
+        "text-anchor": "top",
+        "text-offset": [
+          0,
+          0.5
+        ],
+        "symbol-sort-key": [
+          "get",
+          "scalerank"
+        ]
+      },
+      "paint": {
+        "text-color": "#333",
+        "text-halo-color": "#fff",
+        "text-halo-width": 1.2
+      }
+    }
+  ]
+}
