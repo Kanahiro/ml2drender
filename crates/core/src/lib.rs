@@ -3293,6 +3293,53 @@ mod tests {
     }
 
     #[test]
+    fn projected_lines_reach_the_edge_of_the_map() {
+        // An orthographic globe at zoom 0: the meridian 150°W leaves it at 20.3°S, past the edge of
+        // its z5 Mercator row (11.2°S) where its segment at that zoom (1/32 of the tile) ends. The
+        // segment across the edge is drawn up to the edge, not left out.
+        let style = r##"{"version":8,"sources":{"g":{"type":"geojson","data":{"type":"LineString","coordinates":[[-150,85],[-150,-85]]}}},
+            "layers":[{"id":"bg","type":"background","paint":{"background-color":"#fff"}},
+            {"id":"l","type":"line","source":"g","paint":{"line-color":"#000","line-width":2}}]}"##;
+        let crs = test_crs::projected(
+            "Orthographic",
+            test_crs::WGS84,
+            &[("Latitude of natural origin", 35.0), ("Longitude of natural origin", 135.0)],
+        );
+        let p = projection::Projection::parse(&crs).unwrap();
+        let (n, e) = (256usize, 12_900_000.0);
+        let [cx, cy] = p.forward(135.0, 35.0);
+        let view = reproject::ProjectedView {
+            projjson: crs.clone(),
+            bbox: [cx - e / 2.0, cy - e / 2.0, cx + e / 2.0, cy + e / 2.0],
+            bearing: 0.0,
+            width: n as u32,
+            height: n as u32,
+            pixel_ratio: 1.0,
+            margin: 0,
+            tiled: false,
+        };
+        let mut r = Renderer::new(style, View::tile(0, 0, 0, 512)).unwrap();
+        r.set_projected_view(&view).unwrap();
+        assert!(r.needs().is_empty());
+        let rgba = r.render().unwrap();
+        for lat in [-5.0, -12.0, -15.0, -18.0, -20.0] {
+            let [x, y] = p.forward(-150.0, lat);
+            let (px, py) = (
+                ((x - cx) / e * n as f64 + n as f64 / 2.0) as usize,
+                ((cy - y) / e * n as f64 + n as f64 / 2.0) as usize,
+            );
+            // Black on the map within a pixel (off the map is transparent).
+            let dark = (py - 1..=py + 1).any(|y| {
+                (px - 1..=px + 1).any(|x| {
+                    let c = &rgba[(y * n + x) * 4..][..4];
+                    c[3] == 255 && c[0] < 128
+                })
+            });
+            assert!(dark, "150°W at {lat}° ({px}, {py}) not drawn");
+        }
+    }
+
+    #[test]
     fn projected_views_west_of_an_eastern_central_meridian_draw() {
         // Equal Earth Asia-Pacific (central meridian 150°E): a view of the Americas (west of 0°,
         // more than 180° from 150°E in raw longitude) still draws.

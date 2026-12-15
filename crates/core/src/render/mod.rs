@@ -31,6 +31,9 @@ pub const BEND_PX: f64 = 0.25;
 /// segment turns around much of the map).
 const BEND_DEPTH: u32 = 6;
 
+/// Halvings of a segment across the map's edge to find it (`densify`), as `Warp::edge_between`.
+const EDGE_STEPS: u32 = 30;
+
 fn mid(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
     [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0]
 }
@@ -38,8 +41,15 @@ fn mid(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
 /// `line` with segments longer than `max` split evenly, then halved while the midpoint projected
 /// with `project` is more than `tol` (projected units) off the middle of the projected chord, or off
 /// the map (NaN) between ends on it. Segments with an end off the map are not split: the map's edge
-/// cuts there.
-pub fn densify(line: &[[f64; 2]], max: f64, tol: f64, project: impl Fn([f64; 2]) -> [f64; 2]) -> Vec<[f64; 2]> {
+/// cuts there. With `to_edge`, such a segment gets a point at the edge (the last on the map, by
+/// bisection), so that what is drawn of it, which ends at its last point on the map, reaches the edge.
+pub fn densify(
+    line: &[[f64; 2]],
+    max: f64,
+    tol: f64,
+    to_edge: bool,
+    project: impl Fn([f64; 2]) -> [f64; 2],
+) -> Vec<[f64; 2]> {
     type P = ([f64; 2], [f64; 2]);
     fn bend(a: P, b: P, depth: u32, tol: f64, project: &impl Fn([f64; 2]) -> [f64; 2], out: &mut Vec<[f64; 2]>) {
         let m = mid(a.0, b.0);
@@ -57,8 +67,28 @@ pub fn densify(line: &[[f64; 2]], max: f64, tol: f64, project: impl Fn([f64; 2])
     let mut prev: Option<P> = None;
     let mut push = |p: [f64; 2], out: &mut Vec<[f64; 2]>| {
         let q = (p, project(p));
-        if let Some(a) = prev {
-            bend(a, q, BEND_DEPTH, tol, &project, out);
+        match prev {
+            Some(a) if to_edge && a.1[0].is_finite() != q.1[0].is_finite() => {
+                let (mut on, mut off) = if a.1[0].is_finite() { (a, q.0) } else { (q, a.0) };
+                for _ in 0..EDGE_STEPS {
+                    let m = mid(on.0, off);
+                    match project(m) {
+                        pm if pm[0].is_finite() => on = (m, pm),
+                        _ => off = m,
+                    }
+                }
+                if on.0 != a.0 && on.0 != q.0 {
+                    if a.1[0].is_finite() {
+                        bend(a, on, BEND_DEPTH, tol, &project, out);
+                        out.push(on.0);
+                    } else {
+                        out.push(on.0);
+                        bend(on, q, BEND_DEPTH, tol, &project, out);
+                    }
+                }
+            }
+            Some(a) => bend(a, q, BEND_DEPTH, tol, &project, out),
+            None => {}
         }
         out.push(p);
         prev = Some(q);
@@ -132,15 +162,18 @@ fn subdivide(points: &mut Vec<[f64; 2]>, triangles: &[usize], max: f64) -> Vec<u
     out
 }
 
-/// A feature's lines or rings in `tile` as drawn with `ctx`: split for a projected output.
+/// A feature's lines or rings in `tile` as drawn with `ctx`: split for a projected output. Lines
+/// (`to_edge`) get a point on the map's edge where they leave it (see `densify`); rings that leave
+/// it follow the edge instead (`edge_triangles`).
 pub fn drawn_geometry<'a>(
     ctx: &Ctx,
     tile: &RenderTile,
     geometry: &'a [Vec<[f64; 2]>],
+    to_edge: bool,
 ) -> std::borrow::Cow<'a, [Vec<[f64; 2]>]> {
     match ctx.tile_to_crs(tile) {
         Some((project, tol)) => {
-            geometry.iter().map(|l| densify(l, PROJECTED_SEGMENT, tol, &project)).collect::<Vec<_>>().into()
+            geometry.iter().map(|l| densify(l, PROJECTED_SEGMENT, tol, to_edge, &project)).collect::<Vec<_>>().into()
         }
         None => geometry.into(),
     }
@@ -251,7 +284,7 @@ impl FillBucket {
             // MapLibre fills any geometry as rings (a line too); points have no area.
             .filter(|(_, f)| f.ty != GeomType::Point)
             .map(|(i, f)| {
-                let rings = drawn_geometry(ctx, &tf.tile, &f.geometry);
+                let rings = drawn_geometry(ctx, &tf.tile, &f.geometry, false);
                 let polygons = classify_ring_indices(&rings, 500)
                     .into_iter()
                     .map(|polygon| {
