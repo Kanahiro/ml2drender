@@ -31,8 +31,8 @@ pub const BEND_PX: f64 = 0.25;
 /// segment turns around much of the map).
 const BEND_DEPTH: u32 = 6;
 
-/// Halvings of a segment across the map's edge to find it (`densify`), as `Warp::edge_between`.
-const EDGE_STEPS: u32 = 30;
+/// Halvings of a segment across the map's edge to find it (`densify`, `Warp::edge_between`).
+pub(crate) const EDGE_STEPS: u32 = 30;
 
 fn mid(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
     [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0]

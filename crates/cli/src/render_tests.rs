@@ -187,8 +187,9 @@ fn hash_rgba(rgba: &[u8]) -> String {
 }
 
 /// Our own tests of projected views (no upstream render test has one): `tests/projected/style.json`
-/// drawn in each CRS of `cases.json`, compared bit for bit with the snapshot `<name>.png` (made by
-/// this renderer, so they catch changes, not errors). `UPDATE_SNAPSHOTS=1` rewrites those that differ.
+/// drawn in each CRS of `cases.json`, compared with the snapshot `<name>.png` like the render tests
+/// (made by this renderer, so they catch changes, not errors). `UPDATE_SNAPSHOTS=1` rewrites those
+/// that differ at all.
 fn run_projected(filter: Option<&str>, assets: &Path, out_dir: &Path, results: &mut Vec<Value>) -> Tally {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/projected");
     let style = read_json(&dir.join("style.json"));
@@ -246,39 +247,27 @@ fn projected_one(
         ((width as f64 * view.pixel_ratio).round() as usize, (height as f64 * view.pixel_ratio).round() as usize);
     let rgba = render(style, View::tile(0, 0, 0, 512), Some(&view), None, true, assets)?;
     let hash = hash_rgba(&rgba);
-    let Some((_, _, expected)) = decode_png(snapshot).filter(|&(ew, eh, _)| (ew, eh) == (w, h)) else {
-        if update {
-            encode_png(snapshot, w, h, &rgba);
-            return Ok((hash, None));
-        }
-        return Ok((hash, Some(format!("no {w}x{h} snapshot (UPDATE_SNAPSHOTS=1 to write it)"))));
-    };
-    if expected == rgba {
+    let expected = decode_png(snapshot).filter(|&(ew, eh, _)| (ew, eh) == (w, h)).map(|(_, _, px)| px);
+    if expected.as_ref() == Some(&rgba) {
         return Ok((hash, None));
     }
     if update {
         encode_png(snapshot, w, h, &rgba);
         return Ok((hash, None));
     }
+    let Some(expected) = expected else {
+        return Ok((hash, Some(format!("no {w}x{h} snapshot (UPDATE_SNAPSHOTS=1 to write it)"))));
+    };
     // The render tests' defaults: libm differs across systems (e.g. glibc versions) in the last bits,
     // which can move an edge pixel's coverage by a few levels.
     let (threshold, allowed) = (0.1285, 0.00025);
-    let visible = crate::pixelmatch::pixelmatch(&rgba, &expected, &mut vec![0; w * h * 4], w, h, threshold);
-    if visible as f64 / (w * h) as f64 <= allowed {
+    let mut diff = vec![0; w * h * 4];
+    let n = crate::pixelmatch::pixelmatch(&rgba, &expected, &mut diff, w, h, threshold);
+    if n as f64 / (w * h) as f64 <= allowed {
         return Ok((hash, None));
     }
-    let mut diff = vec![0; w * h * 4];
-    crate::pixelmatch::pixelmatch(&rgba, &expected, &mut diff, w, h, 0.0);
     write_report(out_dir, w, h, &rgba, &expected, &diff);
-    let n = rgba.as_chunks::<4>().0.iter().zip(expected.as_chunks::<4>().0).filter(|(a, b)| a != b).count();
-    let max = rgba.iter().zip(&expected).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
-    Ok((
-        hash,
-        Some(format!(
-            "{visible} pixels differ from the snapshot above the render tests' threshold ({n} at all, channels by up \
-             to {max}; UPDATE_SNAPSHOTS=1 to accept)"
-        )),
-    ))
+    Ok((hash, Some(format!("{n} pixels differ from the snapshot (UPDATE_SNAPSHOTS=1 to accept)"))))
 }
 
 /// The host loop: answer `needs()` from the local assets until it is empty, then render.
