@@ -590,7 +590,7 @@ impl LineBucket {
                 _ => None,
             };
             let (join, cap) = (l("line-join"), l("line-cap"));
-            for line in super::drawn_geometry(ctx, &f.geometry).iter() {
+            for line in super::drawn_geometry(ctx, &tf.tile, &f.geometry).iter() {
                 b.add_line(
                     line,
                     f.ty == GeomType::Polygon,
@@ -860,7 +860,16 @@ fn draw_feature(
     let broken: Vec<bool> = match rotations {
         Some(_) => points
             .windows(2)
-            .map(|w| super::bent(|q| ctx.transform.world_to_screen(to_world(q)), w[0].0, w[1].0, w[0].1, w[1].1))
+            .map(|w| {
+                super::bent(
+                    |q| ctx.transform.world_to_screen(to_world(q)),
+                    w[0].0,
+                    w[1].0,
+                    w[0].1,
+                    w[1].1,
+                    super::BENT_MIN,
+                )
+            })
             .collect(),
         None => Vec::new(),
     };

@@ -24,18 +24,54 @@ pub const EXTENT: f64 = 8192.0;
 /// projected segments curve.
 const PROJECTED_SEGMENT: f64 = EXTENT / 32.0;
 
-/// `line` with segments longer than `max` split evenly.
-pub fn densify(line: &[[f64; 2]], max: f64) -> Vec<[f64; 2]> {
+/// Most a projected segment's midpoint may stray from its projected chord's, in output pixels.
+pub const BEND_PX: f64 = 0.25;
+
+/// Most halvings of a segment for `BEND_PX` (near an azimuthal projection's antipode, a short
+/// segment turns around much of the map).
+const BEND_DEPTH: u32 = 6;
+
+fn mid(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
+    [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0]
+}
+
+/// `line` with segments longer than `max` split evenly, then halved while the midpoint projected
+/// with `project` is more than `tol` (projected units) off the middle of the projected chord, or off
+/// the map (NaN) between ends on it. Segments with an end off the map are not split: the map's edge
+/// cuts there.
+pub fn densify(line: &[[f64; 2]], max: f64, tol: f64, project: impl Fn([f64; 2]) -> [f64; 2]) -> Vec<[f64; 2]> {
+    type P = ([f64; 2], [f64; 2]);
+    fn bend(a: P, b: P, depth: u32, tol: f64, project: &impl Fn([f64; 2]) -> [f64; 2], out: &mut Vec<[f64; 2]>) {
+        let m = mid(a.0, b.0);
+        let (pm, c) = (project(m), mid(a.1, b.1));
+        // A midpoint off the map between ends on it is split too, for the map's edge to be found.
+        let off = (pm[0] - c[0]).powi(2) + (pm[1] - c[1]).powi(2);
+        if depth == 0 || !(off > tol * tol || pm[0].is_nan() && c[0].is_finite()) {
+            return;
+        }
+        bend(a, (m, pm), depth - 1, tol, project, out);
+        out.push(m);
+        bend((m, pm), b, depth - 1, tol, project, out);
+    }
     let mut out = Vec::with_capacity(line.len());
+    let mut prev: Option<P> = None;
+    let mut push = |p: [f64; 2], out: &mut Vec<[f64; 2]>| {
+        let q = (p, project(p));
+        if let Some(a) = prev {
+            bend(a, q, BEND_DEPTH, tol, &project, out);
+        }
+        out.push(p);
+        prev = Some(q);
+    };
     for (i, &p) in line.iter().enumerate() {
         if let Some(&a) = i.checked_sub(1).map(|j| &line[j]) {
             let n = (((p[0] - a[0]).powi(2) + (p[1] - a[1]).powi(2)).sqrt() / max).ceil() as usize;
-            out.extend((1..n).map(|k| {
+            for k in 1..n {
                 let t = k as f64 / n as f64;
-                [a[0] + (p[0] - a[0]) * t, a[1] + (p[1] - a[1]) * t]
-            }));
+                push([a[0] + (p[0] - a[0]) * t, a[1] + (p[1] - a[1]) * t], &mut out);
+            }
         }
-        out.push(p);
+        push(p, &mut out);
     }
     out
 }
@@ -96,12 +132,17 @@ fn subdivide(points: &mut Vec<[f64; 2]>, triangles: &[usize], max: f64) -> Vec<u
     out
 }
 
-/// A feature's lines or rings as drawn with `ctx`: split for a projected output.
-pub fn drawn_geometry<'a>(ctx: &Ctx, geometry: &'a [Vec<[f64; 2]>]) -> std::borrow::Cow<'a, [Vec<[f64; 2]>]> {
-    if ctx.transform.is_projected() {
-        geometry.iter().map(|l| densify(l, PROJECTED_SEGMENT)).collect::<Vec<_>>().into()
-    } else {
-        geometry.into()
+/// A feature's lines or rings in `tile` as drawn with `ctx`: split for a projected output.
+pub fn drawn_geometry<'a>(
+    ctx: &Ctx,
+    tile: &RenderTile,
+    geometry: &'a [Vec<[f64; 2]>],
+) -> std::borrow::Cow<'a, [Vec<[f64; 2]>]> {
+    match ctx.tile_to_crs(tile) {
+        Some((project, tol)) => {
+            geometry.iter().map(|l| densify(l, PROJECTED_SEGMENT, tol, &project)).collect::<Vec<_>>().into()
+        }
+        None => geometry.into(),
     }
 }
 
@@ -135,11 +176,11 @@ pub struct TileFeatures<'a> {
 
 impl TileFeatures<'_> {
     /// `build`'s result for `layer` in this tile, shared by its layout group. It must depend
-    /// only on the tile, the layer's source data and layout, and whether `ctx` is projected
-    /// (geometry is split then), not on paint or the camera: it is reused across layers and renders.
+    /// only on the tile, the layer's source data and layout, and the CRS `ctx` projects to, if any
+    /// (geometry is split for it then), not on paint or the camera: it is reused across layers and renders.
     pub fn bucket<T: 'static>(&self, layer: &Layer, ctx: &Ctx, build: impl FnOnce() -> T) -> Rc<T> {
-        if ctx.transform.is_projected() {
-            return self.bucket_keyed(&format!("{}\0projected", layer.layout_group), build);
+        if let Some(crs) = ctx.transform.crs_key() {
+            return self.bucket_keyed(&format!("{}\0{crs:x}", layer.layout_group), build);
         }
         self.bucket_keyed(&layer.layout_group, build)
     }
@@ -194,6 +235,10 @@ struct FillPolygon {
     ring_lens: Vec<usize>,
     /// `earcut` indices into `points`.
     triangles: Vec<usize>,
+    /// Whether a ring leaves the projected output's map (e.g. through an azimuthal projection's
+    /// antipode, which spreads over its outline): triangles cannot follow the edge there, so the
+    /// polygon is triangulated on screen instead, along the edge (`Warp::project_screen`).
+    edge: bool,
 }
 
 impl FillBucket {
@@ -206,7 +251,7 @@ impl FillBucket {
             // MapLibre fills any geometry as rings (a line too); points have no area.
             .filter(|(_, f)| f.ty != GeomType::Point)
             .map(|(i, f)| {
-                let rings = drawn_geometry(ctx, &f.geometry);
+                let rings = drawn_geometry(ctx, &tf.tile, &f.geometry);
                 let polygons = classify_ring_indices(&rings, 500)
                     .into_iter()
                     .map(|polygon| {
@@ -223,11 +268,20 @@ impl FillBucket {
                         let mut triangles = Vec::new();
                         earcut.earcut(points.iter().copied(), &holes, &mut triangles);
                         triangles.shrink_to_fit();
-                        // Long interior edges curve in a projected output too (after the rings' points).
-                        if ctx.transform.is_projected() {
+                        let mut edge = false;
+                        if let Some((project, _)) = ctx.tile_to_crs(&tf.tile) {
+                            // Long interior edges curve in a projected output too (after the rings' points).
                             triangles = subdivide(&mut points, &triangles, PROJECTED_SEGMENT);
+                            let crs: Vec<[f64; 2]> = points.iter().map(|&p| project(p)).collect();
+                            edge = crs.iter().any(|p| !p[0].is_finite())
+                                || triangles.as_chunks::<3>().0.iter().any(|t| {
+                                    (0..3).any(|i| {
+                                        let (a, b) = (t[i], t[(i + 1) % 3]);
+                                        bent(&project, points[a], points[b], crs[a], crs[b], 0.0)
+                                    })
+                                });
                         }
-                        FillPolygon { points, ring_lens: polygon.iter().map(|r| r.len()).collect(), triangles }
+                        FillPolygon { points, ring_lens: polygon.iter().map(|r| r.len()).collect(), triangles, edge }
                     })
                     .collect();
                 (i, polygons)
@@ -307,6 +361,18 @@ impl<'a> Ctx<'a> {
     pub fn tile_origin(&self, tile: &RenderTile) -> [f64; 2] {
         let s = self.tile_px(tile);
         [tile.canonical.x as f64 * s + tile.wrap as f64 * self.transform.world_size, tile.canonical.y as f64 * s]
+    }
+
+    /// Tile units (EXTENT) → CRS coordinates of a projected output, `None` for Mercator, and `BEND_PX`
+    /// in CRS units at the tile's zoom: in the copy of the tile nearest the projection's central
+    /// meridian (on the map), whatever the camera (it is for buckets, which outlive it).
+    pub fn tile_to_crs(&self, tile: &RenderTile) -> Option<(impl Fn([f64; 2]) -> [f64; 2] + use<'a>, f64)> {
+        let warp = self.transform.warp()?;
+        let n = (1u64 << tile.canonical.z) as f64;
+        let (x, y) = (tile.canonical.x as f64, tile.canonical.y as f64);
+        let shift = warp.central_x().map_or(0.0, |c| (c - (x + 0.5) / n).round());
+        let project = move |p: [f64; 2]| warp.world_to_crs([(x + p[0] / EXTENT) / n + shift, (y + p[1] / EXTENT) / n]);
+        Some((project, warp.css_pixel(tile.overscaled_z as f64) * BEND_PX))
     }
 
     /// Tile units (EXTENT) → world CSS pixels.
@@ -744,18 +810,25 @@ pub fn draw_fill(
                 continue;
             }
             for polygon in polygons {
-                let screen: Vec<[f64; 2]> = polygon.points.iter().map(|p| to_screen(*p)).collect();
-                let vary = vary_of(&tp, pattern_size, &polygon.points, &screen);
-                for t in polygon.triangles.as_chunks::<3>().0 {
+                let (screen, triangles) = match ctx.transform.warp().filter(|_| polygon.edge) {
+                    Some(warp) => {
+                        let (screen, triangles) = edge_triangles(ctx, layer, tf, warp, polygon);
+                        (screen, std::borrow::Cow::Owned(triangles))
+                    }
+                    None => (polygon.points.iter().map(|p| to_screen(*p)).collect(), (&polygon.triangles).into()),
+                };
+                // Patterns of a projected output take the screen position only.
+                let vary = vary_of(&tp, pattern_size, if polygon.edge { &screen } else { &polygon.points }, &screen);
+                for t in triangles.as_chunks::<3>().0 {
                     let p = [screen[t[0]], screen[t[1]], screen[t[2]]];
                     // Projections keep orientation and bend edges gently, except across a
                     // singularity (e.g. near the antipode of an azimuthal projection, which spreads
                     // a triangle's corners around the rim): its chord triangle would cover the map.
-                    let tri = [polygon.points[t[0]], polygon.points[t[1]], polygon.points[t[2]]];
-                    if ctx.transform.is_projected()
-                        && (0..3).any(|i| bent(&to_screen, tri[i], tri[(i + 1) % 3], p[i], p[(i + 1) % 3]))
-                    {
-                        continue;
+                    if ctx.transform.is_projected() && !polygon.edge {
+                        let tri = [polygon.points[t[0]], polygon.points[t[1]], polygon.points[t[2]]];
+                        if (0..3).any(|i| bent(&to_screen, tri[i], tri[(i + 1) % 3], p[i], p[(i + 1) % 3], BENT_MIN)) {
+                            continue;
+                        }
                     }
                     if constant_opaque {
                         let w = target.w;
@@ -820,7 +893,7 @@ pub fn draw_fill(
                     for i in 1..len + open as usize {
                         let (a, b) = (start + i - 1, start + i % len);
                         if ctx.transform.is_projected()
-                            && bent(&to_screen, polygon.points[a], polygon.points[b], screen[a], screen[b])
+                            && bent(&to_screen, polygon.points[a], polygon.points[b], screen[a], screen[b], BENT_MIN)
                         {
                             continue;
                         }
@@ -967,14 +1040,72 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
     }
 }
 
+/// An `edge` polygon's rings projected along the edge of the map, in output device pixels, and their
+/// triangles.
+fn edge_triangles(
+    ctx: &Ctx,
+    layer: &Layer,
+    tf: &TileFeatures,
+    warp: &crate::reproject::Warp,
+    polygon: &FillPolygon,
+) -> (Vec<[f64; 2]>, Vec<usize>) {
+    let to_world = ctx.tile_to_world(&tf.tile);
+    let tr = ctx.translate(layer, "fill", &tf.tile);
+    let ws = ctx.transform.world_size;
+    let mut start = 0;
+    let rings: Vec<Vec<[f64; 2]>> = polygon
+        .ring_lens
+        .iter()
+        .map(|&len| {
+            let ring = &polygon.points[start..start + len];
+            start += len;
+            ring.iter()
+                .map(|&p| {
+                    let w = to_world(p);
+                    [(w[0] + tr[0]) / ws, (w[1] + tr[1]) / ws]
+                })
+                .collect()
+        })
+        .collect();
+    // As densified in the bucket: the union in `project_screen` merges collinear points again,
+    // and an edge with both ends off the map would lose what is on it in between.
+    let segment = PROJECTED_SEGMENT / EXTENT / (1u64 << tf.tile.canonical.z) as f64;
+    let rings = warp.project_screen(GeomType::Polygon, rings, segment);
+    let (mut points, mut triangles) = (Vec::new(), Vec::new());
+    let mut earcut = earcut::Earcut::new();
+    for polygon in classify_rings(&rings, usize::MAX) {
+        let base = points.len();
+        let mut holes = Vec::new();
+        for (i, ring) in polygon.iter().enumerate() {
+            if i > 0 {
+                holes.push(points.len() - base);
+            }
+            points.extend_from_slice(ring);
+        }
+        let mut t = Vec::new();
+        earcut.earcut(points[base..].iter().copied(), &holes, &mut t);
+        triangles.extend(t.into_iter().map(|i| base + i));
+    }
+    (points, triangles)
+}
+
+/// Device pixels under which `bent` chords are not checked when drawing: they are most edges.
+pub const BENT_MIN: f64 = 32.0;
+
 /// Whether the projected segment `a`–`b` (tile units, drawn from `sa` to `sb`) strays from its chord by
 /// over a quarter of the chord's length at its midpoint: it passes a singularity of the projection,
-/// and its chord cuts across the map. Chords under `BENT_MIN` device pixels are not checked: they can
-/// only misdraw that much, and they are most edges.
-fn bent(to_screen: impl Fn([f64; 2]) -> [f64; 2], a: [f64; 2], b: [f64; 2], sa: [f64; 2], sb: [f64; 2]) -> bool {
-    const BENT_MIN: f64 = 32.0;
+/// and its chord cuts across the map. Chords under `min` projected units are not checked: they can
+/// only misdraw that much.
+fn bent(
+    to_screen: impl Fn([f64; 2]) -> [f64; 2],
+    a: [f64; 2],
+    b: [f64; 2],
+    sa: [f64; 2],
+    sb: [f64; 2],
+    min: f64,
+) -> bool {
     let len2 = (sb[0] - sa[0]).powi(2) + (sb[1] - sa[1]).powi(2);
-    if len2 < BENT_MIN * BENT_MIN {
+    if len2 < min * min {
         return false;
     }
     let m = to_screen([(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0]);
