@@ -813,14 +813,15 @@ impl Warp {
     }
 
     /// Draws the Mercator picture `src` (rendered with `t`) over `dst` inside the margin, which is
-    /// cropped, then clears `src`.
+    /// cropped, then clears `src`. Rasters and DEMs are drawn moved by their pixel alignment
+    /// (`aligned_offset`), so they are read there.
     pub fn composite(&self, src: &mut Target, t: &Transform, dst: &mut Target) {
-        let ws = t.world_size;
+        let (ws, off) = (t.world_size, t.aligned_offset());
         for (i, m) in self.inner_pixels() {
             if m[0].is_nan() {
                 continue;
             }
-            let [sx, sy] = t.world_to_screen([m[0] * ws, m[1] * ws]);
+            let [sx, sy] = t.world_to_screen([m[0] * ws + off[0], m[1] * ws + off[1]]);
             let px = sample(src, sx - 0.5, sy - 0.5);
             if px != [0.0; 4] {
                 dst.blend(i, px);
@@ -1181,7 +1182,7 @@ mod tests {
         };
         let (warp, mercator) = Warp::new(&polar).unwrap();
         let m = mercator.unwrap();
-        let t = Transform::new(m.center, m.zoom, m.bearing, m.width as f64, m.height as f64, m.pixel_ratio);
+        let t = Transform::unconstrained(m.center, m.zoom, m.bearing, m.width as f64, m.height as f64, m.pixel_ratio);
         for n in warp.pixel_world() {
             let s = t.world_to_screen([n[0] * t.world_size, n[1] * t.world_size]);
             assert!(

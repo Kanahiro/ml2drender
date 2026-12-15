@@ -64,17 +64,32 @@ pub struct Transform {
 
 impl Transform {
     pub fn new(center: [f64; 2], zoom: f64, bearing_deg: f64, width: f64, height: f64, pixel_ratio: f64) -> Transform {
-        let world_size = 512.0 * 2f64.powf(zoom);
-        let lat = center[1].clamp(-MAX_LAT, MAX_LAT);
-        let mut c = [mercator_x(center[0]) * world_size, mercator_y(lat) * world_size];
+        let mut t = Transform::unconstrained(center, zoom, bearing_deg, width, height, pixel_ratio);
         // Like MapLibre's `_constrain` for an unrotated mercator map: keep the world filling
         // the viewport vertically when it is tall enough.
+        let (world_size, c) = (t.world_size, &mut t.center);
         if world_size >= height {
             let half = height / 2.0;
             c[1] = c[1].clamp(half, world_size - half);
         } else {
             c[1] = world_size / 2.0;
         }
+        t
+    }
+
+    /// `new` centered where asked, for the Mercator picture of a projected view: it covers the
+    /// output's Mercator positions, which a constrained camera would move off.
+    pub fn unconstrained(
+        center: [f64; 2],
+        zoom: f64,
+        bearing_deg: f64,
+        width: f64,
+        height: f64,
+        pixel_ratio: f64,
+    ) -> Transform {
+        let world_size = 512.0 * 2f64.powf(zoom);
+        let lat = center[1].clamp(-MAX_LAT, MAX_LAT);
+        let c = [mercator_x(center[0]) * world_size, mercator_y(lat) * world_size];
         let bearing_rad = -bearing_deg.to_radians();
         let rot = [bearing_rad.sin_cos(), (-bearing_rad).sin_cos()];
         Transform {

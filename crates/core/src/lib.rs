@@ -502,11 +502,13 @@ impl Renderer {
         self.max_zoom = max_zoom;
         let v = self.view;
         let zoom = v.zoom.clamp(tile::MIN_ZOOM, max_zoom);
-        self.transform = Transform::new(v.center, zoom, v.bearing, v.width as f64, v.height as f64, v.pixel_ratio);
+        let (w, h) = (v.width as f64, v.height as f64);
+        self.transform = match &self.projected {
+            // The Mercator picture's resolution; vertices are drawn at the output's (`reprojected`).
+            Some((_, warp)) => Transform::unconstrained(v.center, zoom, v.bearing, w, h, warp.picture_ratio),
+            None => Transform::new(v.center, zoom, v.bearing, w, h, v.pixel_ratio),
+        };
         self.transform.set_margin(v.margin);
-        if let Some((_, warp)) = &self.projected {
-            self.transform.pixel_ratio = warp.picture_ratio;
-        }
     }
 
     /// Moves the camera. Fetched resources and the layer buckets built from them are kept (up
@@ -560,9 +562,8 @@ impl Renderer {
         if let Some(mercator) = mercator {
             self.set_view(mercator);
         }
-        // The Mercator picture's resolution; vertices are drawn at the output's (`reprojected`).
-        self.transform.pixel_ratio = warp.picture_ratio;
         self.projected = Some((view.clone(), Rc::new(warp)));
+        self.set_max_zoom(self.max_zoom);
         if view.tiled != tiled {
             *self.glyph_dependencies.get_mut() = None;
         }
@@ -3337,6 +3338,43 @@ mod tests {
             });
             assert!(dark, "150°W at {lat}° ({px}, {py}) not drawn");
         }
+    }
+
+    #[test]
+    fn projected_rasters_cover_views_near_a_pole() {
+        // A polar view whose Mercator picture is taller than the world near it: MapLibre's camera
+        // would move it back to the middle, off the output's Mercator positions.
+        let style = r##"{"version":8,"sources":{"r":{"type":"raster","tiles":["/{z}/{x}/{y}"],"tileSize":256,"maxzoom":0}},
+            "layers":[{"id":"bg","type":"background","paint":{"background-color":"#f00"}},
+            {"id":"r","type":"raster","source":"r","paint":{"raster-fade-duration":0}}]}"##;
+        let crs = test_crs::projected(
+            "Polar Stereographic (variant B)",
+            test_crs::WGS84,
+            &[("Latitude of standard parallel", 70.0), ("Longitude of origin", -45.0)],
+        );
+        let (n, e) = (128usize, 9_000_000.0);
+        let view = reproject::ProjectedView {
+            projjson: crs,
+            bbox: [-e / 2.0, -e / 2.0, e / 2.0, e / 2.0],
+            bearing: 30.0,
+            width: n as u32,
+            height: n as u32,
+            pixel_ratio: 1.0,
+            margin: 0,
+            tiled: false,
+        };
+        let mut r = Renderer::new(style, View::tile(0, 0, 0, 512)).unwrap();
+        r.set_projected_view(&view).unwrap();
+        let png = encode_png(&[0, 0, 0, 255].repeat(64), 8, 8).unwrap();
+        for need in r.needs() {
+            r.provide(&need.url, Some(&png));
+        }
+        assert!(r.needs().is_empty());
+        let rgba = r.render().unwrap();
+        // The raster wherever Mercator has the pixel (transparent past 85.05°N), never the bare
+        // background.
+        let red = rgba.chunks(4).filter(|c| c == &[255, 0, 0, 255]).count();
+        assert_eq!(red, 0, "{red} of {} pixels without the raster", n * n);
     }
 
     #[test]
