@@ -206,6 +206,9 @@ fn run_projected(filter: Option<&str>, assets: &Path, out_dir: &Path, results: &
             Ok((hash, Some(e))) => ("fail", json!(e), Some(hash)),
             Err(e) => ("fail", json!(e), None),
         };
+        if status == "fail" {
+            eprintln!("{id}: {detail}");
+        }
         tally.add(status);
         results.push(json!({"id": id, "status": status, "detail": detail, "hash": hash}));
     }
@@ -251,10 +254,19 @@ fn projected_one(
         }
         Some((ew, eh, expected)) if (ew, eh) == (w, h) => {
             let mut diff = vec![0; w * h * 4];
+            // The render tests' threshold, to tell rounding apart from changes one can see.
+            let visible = crate::pixelmatch::pixelmatch(&rgba, &expected, &mut vec![0; w * h * 4], w, h, 0.1285);
             crate::pixelmatch::pixelmatch(&rgba, &expected, &mut diff, w, h, 0.0);
             write_report(out_dir, w, h, &rgba, &expected, &diff);
             let n = rgba.as_chunks::<4>().0.iter().zip(expected.as_chunks::<4>().0).filter(|(a, b)| a != b).count();
-            Ok((hash, Some(format!("{n} pixels differ from the snapshot (UPDATE_SNAPSHOTS=1 to accept)"))))
+            let max = rgba.iter().zip(&expected).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+            Ok((
+                hash,
+                Some(format!(
+                    "{n} pixels differ from the snapshot ({visible} above the render tests' threshold, channels by up \
+                     to {max}; UPDATE_SNAPSHOTS=1 to accept)"
+                )),
+            ))
         }
         _ => Ok((hash, Some(format!("no {w}x{h} snapshot (UPDATE_SNAPSHOTS=1 to write it)")))),
     }
