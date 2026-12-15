@@ -362,9 +362,12 @@ impl Warp {
         // wherever they are. A local scale would change across the view and seam neighboring tiles.
         let zoom = (warp.proj.units_per_turn() / (512.0 * (ux * uy).sqrt() * view.pixel_ratio)).log2();
         let zoom = zoom.max(tile::MIN_ZOOM);
-        // The nodes' box along the axes of the Mercator view, which has the view's bearing.
+        // The box of the nodes and of the pixels (which reach past them where cells are exact: on the
+        // domain's edge and across the cut where longitudes unwrap) along the axes of the Mercator
+        // view, which has the view's bearing.
+        warp.nodes = nodes;
         let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
-        for n in nodes.iter().filter(|n| n[0].is_finite()) {
+        for n in warp.nodes.iter().chain(warp.pixel_world()).filter(|n| n[0].is_finite()) {
             let r = [n[0] * cos - n[1] * sin, n[0] * sin + n[1] * cos];
             (x0, y0, x1, y1) = (x0.min(r[0]), y0.min(r[1]), x1.max(r[0]), y1.max(r[1]));
         }
@@ -389,7 +392,6 @@ impl Warp {
             margin: 0,
             tiled: false,
         };
-        warp.nodes = nodes;
         Ok((warp, Some(mercator)))
     }
 
