@@ -246,30 +246,39 @@ fn projected_one(
         ((width as f64 * view.pixel_ratio).round() as usize, (height as f64 * view.pixel_ratio).round() as usize);
     let rgba = render(style, View::tile(0, 0, 0, 512), Some(&view), None, true, assets)?;
     let hash = hash_rgba(&rgba);
-    match decode_png(snapshot) {
-        Some((ew, eh, expected)) if (ew, eh) == (w, h) && expected == rgba => Ok((hash, None)),
-        _ if update => {
+    let Some((_, _, expected)) = decode_png(snapshot).filter(|&(ew, eh, _)| (ew, eh) == (w, h)) else {
+        if update {
             encode_png(snapshot, w, h, &rgba);
-            Ok((hash, None))
+            return Ok((hash, None));
         }
-        Some((ew, eh, expected)) if (ew, eh) == (w, h) => {
-            let mut diff = vec![0; w * h * 4];
-            // The render tests' threshold, to tell rounding apart from changes one can see.
-            let visible = crate::pixelmatch::pixelmatch(&rgba, &expected, &mut vec![0; w * h * 4], w, h, 0.1285);
-            crate::pixelmatch::pixelmatch(&rgba, &expected, &mut diff, w, h, 0.0);
-            write_report(out_dir, w, h, &rgba, &expected, &diff);
-            let n = rgba.as_chunks::<4>().0.iter().zip(expected.as_chunks::<4>().0).filter(|(a, b)| a != b).count();
-            let max = rgba.iter().zip(&expected).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
-            Ok((
-                hash,
-                Some(format!(
-                    "{n} pixels differ from the snapshot ({visible} above the render tests' threshold, channels by up \
-                     to {max}; UPDATE_SNAPSHOTS=1 to accept)"
-                )),
-            ))
-        }
-        _ => Ok((hash, Some(format!("no {w}x{h} snapshot (UPDATE_SNAPSHOTS=1 to write it)")))),
+        return Ok((hash, Some(format!("no {w}x{h} snapshot (UPDATE_SNAPSHOTS=1 to write it)"))));
+    };
+    if expected == rgba {
+        return Ok((hash, None));
     }
+    if update {
+        encode_png(snapshot, w, h, &rgba);
+        return Ok((hash, None));
+    }
+    // The render tests' defaults: libm differs across systems (e.g. glibc versions) in the last bits,
+    // which can move an edge pixel's coverage by a few levels.
+    let (threshold, allowed) = (0.1285, 0.00025);
+    let visible = crate::pixelmatch::pixelmatch(&rgba, &expected, &mut vec![0; w * h * 4], w, h, threshold);
+    if visible as f64 / (w * h) as f64 <= allowed {
+        return Ok((hash, None));
+    }
+    let mut diff = vec![0; w * h * 4];
+    crate::pixelmatch::pixelmatch(&rgba, &expected, &mut diff, w, h, 0.0);
+    write_report(out_dir, w, h, &rgba, &expected, &diff);
+    let n = rgba.as_chunks::<4>().0.iter().zip(expected.as_chunks::<4>().0).filter(|(a, b)| a != b).count();
+    let max = rgba.iter().zip(&expected).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+    Ok((
+        hash,
+        Some(format!(
+            "{visible} pixels differ from the snapshot above the render tests' threshold ({n} at all, channels by up \
+             to {max}; UPDATE_SNAPSHOTS=1 to accept)"
+        )),
+    ))
 }
 
 /// The host loop: answer `needs()` from the local assets until it is empty, then render.
