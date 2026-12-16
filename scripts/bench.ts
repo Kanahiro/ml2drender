@@ -1,8 +1,9 @@
 // Compare rendering performance of checkouts on upstream fixtures (`pnpm fixtures`), offline.
 // Each variant is a checkout driven through its own JS API (packages/ml2drender/src/index.ts), so API
-// changes between them are fine. Checkouts from before the TypeScript port render with their WASM. The
-// first variant is the baseline; renders alternate between variants. Prints a Markdown report; exits 1
-// if a case is slower than the baseline by > threshold.
+// changes between them are fine. Checkouts from before the TypeScript port render with their WASM. Renders
+// alternate between variants. The report compares the last variant with each earlier one, nearest first
+// (CI: main=… base=… pr=. shows the PR's own change, then the cumulative one). Exits 1 if the last variant
+// is slower than the one before it by > threshold.
 //
 // Usage: pnpm bench <name>=<checkout>[:<wasm>] ... [--samples 15] [--threshold 0.1] [--png <dir>]
 //   TypeScript checkouts need `pnpm install`. For WASM checkouts, <wasm> (relative to the current directory)
@@ -176,9 +177,10 @@ const pyramid = (maxZoom: number) => {
   const tiles = Array.from({length: maxZoom - 13}, (_, i) => Array.from({length: 4 ** (i + 1)}, (_, j) => grid(14 + i)(j))).flat();
   return {series: (i: number) => tiles[i % tiles.length], tiles: tiles.length};
 };
+// `light` cases are small or exercise one part of the renderer: reported in a separate table.
 // With `then`, prime one renderer with `view` before timing. With `series`, include setup once and
 // render `tiles` XYZ tiles (--tiles N overrides it).
-type Case = {name: string; style: string; crs?: object} & (
+type Case = {name: string; style: string; crs?: object; light?: boolean} & (
   {view: View; then?: View[]; series?: never; tiles?: never} | {series: (i: number) => Tile; tiles?: number; view?: never; then?: never}
 );
 const countOf = (c: Case) => tileCount || c.tiles || 0;
@@ -199,31 +201,31 @@ const cases: Case[] = tileCount ? [
   ...['fill', 'line'].flatMap((style) => {
     const view = {center: berlin, zoom: 15, width: 1024, height: 1024};
     return [
-      {name: `bright ${style} only z14`, style, view: {...view, zoom: 14}},
-      {name: `bright ${style} only z15 (reuse)`, style, view, then: [view, view, view, view]},
+      {name: `bright ${style} only z14`, style, view: {...view, zoom: 14}, light: true},
+      {name: `bright ${style} only z15 (reuse)`, style, view, then: [view, view, view, view], light: true},
     ];
   }),
-  {name: 'MVT road lengths, 12 layers', style: 'lengths', view: {center: berlin, zoom: 14, width: 512, height: 512}},
+  {name: 'MVT road lengths, 12 layers', style: 'lengths', view: {center: berlin, zoom: 14, width: 512, height: 512}, light: true},
   {name: 'hillshade + color-relief', style: 'dem', view: {center: terrain, zoom: 13, width: 512, height: 512, pixelRatio: 2}},
   {name: 'hillshade + color-relief, margin 64', style: 'dem', view: {center: terrain, zoom: 13, width: 512, height: 512, pixelRatio: 2, margin: 64}},
   // Margins: one tile, whose margin reads its neighbors only for labels.
-  {name: 'bright tile 15/17605/10749, margin 64', style: 'bright', view: {center: middle, zoom: 15, width: 512, height: 512, margin: 64}},
-  {name: 'bright tile 15/17605/10749 bearing 17°, margin 64', style: 'bright', view: {center: middle, zoom: 15, bearing: 17, width: 512, height: 512, margin: 64}},
+  {name: 'bright tile 15/17605/10749, margin 64', style: 'bright', view: {center: middle, zoom: 15, width: 512, height: 512, margin: 64}, light: true},
+  {name: 'bright tile 15/17605/10749 bearing 17°, margin 64', style: 'bright', view: {center: middle, zoom: 15, bearing: 17, width: 512, height: 512, margin: 64}, light: true},
   {name: 'bright LAEA Europe z15', style: 'bright', crs: laea, view: {center: berlin, zoom: 15, width: 1024, height: 1024}},
   // Inside the middle tile (611 m of its 745 m) and reaching its neighbors with the margin.
-  {name: 'bright LAEA Europe z15, margin 64', style: 'bright', crs: laea, view: {center: middle, zoom: 15, width: 256, height: 256, pixelRatio: 2, margin: 64}},
+  {name: 'bright LAEA Europe z15, margin 64', style: 'bright', crs: laea, view: {center: middle, zoom: 15, width: 256, height: 256, pixelRatio: 2, margin: 64}, light: true},
   // One raster tile; its margin reaches the other three.
-  {name: 'raster tile 12/758/1608, margin 64', style: 'satellite', view: {center: tile(12, 758.5, 1608.5), zoom: 11, width: 256, height: 256, pixelRatio: 2, margin: 64}},
+  {name: 'raster tile 12/758/1608, margin 64', style: 'satellite', view: {center: tile(12, 758.5, 1608.5), zoom: 11, width: 256, height: 256, pixelRatio: 2, margin: 64}, light: true},
   // The same in NAD83 Conus Albers: 128 px (3.7 km) inside the tile (7.9 km), and 3.7 km more each side.
-  {name: 'raster Conus Albers, margin 128', style: 'satellite', crs: crs('EPSG:5070'), view: {center: tile(12, 758.5, 1608.5), zoom: 11.4, width: 128, height: 128, pixelRatio: 2, margin: 128}},
+  {name: 'raster Conus Albers, margin 128', style: 'satellite', crs: crs('EPSG:5070'), view: {center: tile(12, 758.5, 1608.5), zoom: 11.4, width: 128, height: 128, pixelRatio: 2, margin: 128}, light: true},
   {name: 'raster', style: 'satellite', view: {center: terrain, zoom: 13.5, bearing: 17, width: 512, height: 512, pixelRatio: 2}},
-  {name: 'GeoJSON lines, 8 layers', style: 'lines', view: {center: berlin, zoom: 14, width: 512, height: 512, pixelRatio: 2}},
+  {name: 'GeoJSON lines, 8 layers', style: 'lines', view: {center: berlin, zoom: 14, width: 512, height: 512, pixelRatio: 2}, light: true},
   {name: 'GeoJSON 10k labels', style: 'labels', view: {center: berlin, zoom: 14, width: 512, height: 512}},
   {name: 'GeoJSON 1024 icons', style: 'icons', view: iconView},
   // Measure redraws separately from the first render, which loads the sprite and source.
   {name: 'GeoJSON 1024 icons (reuse)', style: 'icons', view: iconView, then: Array<View>(8).fill(iconView)},
   {name: 'bright z14, neighboring data tiles', style: 'bright', view: neighbors[0], then: neighbors.slice(1)},
-  {name: 'GeoJSON lines, 8 layers, neighboring data tiles', style: 'lines', view: neighbors[0], then: neighbors.slice(1)},
+  {name: 'GeoJSON lines, 8 layers, neighboring data tiles', style: 'lines', view: neighbors[0], then: neighbors.slice(1), light: true},
   {name: 'GeoJSON lines, 32 layers, neighboring data tiles', style: 'lines32', view: neighbors[0], then: neighbors.slice(1)},
   // One z14 data tile: the whole of it, then its four z15 quadrants.
   ...[{name: 'bright z15, 4 tiles of one data tile (reuse)', style: 'bright', view: {center: shift(berlin, 15, -512, -512), zoom: 15, width: 1024, height: 1024}},
@@ -310,21 +312,28 @@ const pct = (r: number) => `${r >= 0 ? '+' : ''}${(r * 100).toFixed(1)}%`;
 function change(ratio: number, spreadPercent: number): string {
   const percent = Number((ratio * 100).toFixed(1));
   const delta = pct(ratio);
-  if (Math.abs(percent) <= Math.max(5, spreadPercent)) return `${delta} ⚪ Stable`;
-  if (percent < 0) return `${delta} ${percent <= -10 ? '🚀' : '🟢'} Faster`;
-  return `${delta} ${percent >= 10 ? '🐢' : '🟠'} Slower`;
+  if (Math.abs(percent) <= Math.max(5, spreadPercent)) return `${delta} ⚪`;
+  if (percent < 0) return `${delta} ${percent <= -10 ? '🚀' : '🟢'}`;
+  return `${delta} ${percent >= 10 ? '🐢' : '🟠'}`;
 }
 
 const mib = (bytes: number) => `${(bytes / 2 ** 20).toFixed(1)} MiB`;
 
-const [base, ...others] = loaded;
-const head = `| Case | ${loaded.map((v) => v.name).join(' | ')} | Change | Spread | RGBA |`;
-const rows = [head, `|---|${loaded.map(() => '---:|').join('')}---:|---:|---|`];
+const base = loaded[0];
+// Changes of the last variant against each earlier one, nearest first.
+const last = loaded.length - 1;
+const against = loaded.slice(0, last).map((_, i) => last - 1 - i);
+const head = `| Case | ${loaded.map((v) => `${v.name} (ms)`).join(' | ')} | ${against.map((i) => `vs ${loaded[i].name}`).join(' | ')} | Spread | RGBA |`;
+const separator = `|---|${loaded.map(() => '---:|').join('')}${against.map(() => '---:|').join('')}---:|---|`;
+// Empty cells after the per-variant columns.
+const tail = ' |'.repeat(against.length + 3);
+const tables = {realistic: [head, separator], lightweight: [head, separator], overall: [`| | ${loaded.map((v) => v.name).join(' | ')} |`, `|---|${loaded.map(() => '---:|').join('')}`]};
 const memory = loaded.map(() => 0);
 let regressions = 0;
 for (const c of selected) {
+  const rows = c.light ? tables.lightweight : tables.realistic;
   if (c.crs && loaded.some((v) => typeof v.api.MapRenderer.prototype.projected !== 'function')) {
-    rows.push(`| ${c.name} | ${loaded.map(() => '-').join(' | ')} | Skipped (projected views unavailable) | | |`);
+    rows.push(`| ${c.name} | ${loaded.map(() => '-').join(' | ')} | Skipped (projected views unavailable)${' |'.repeat(against.length + 2)}`);
     continue;
   }
   const runs = loaded.map((v) => ({v, renderer: undefined as Renderer | undefined, times: [] as number[], first: [] as number[], peak: 0, hash: '',
@@ -411,28 +420,27 @@ for (const c of selected) {
     }
   }
   const medians = runs.map((r) => median(r.times));
-  const ratios = medians.slice(1).map((m) => m / medians[0] - 1);
+  const ratios = against.map((i) => medians[last] / medians[i] - 1);
   const spreadPercent = (Math.max(...runs.map((r) => spread(r.times))) * 100).toFixed(1);
-  const worst = Math.max(...ratios);
-  if (worst > threshold) regressions++;
+  if (ratios[0] > threshold) regressions++;
   const same = runs.every((r) => r.hash === runs[0].hash);
-  rows.push(`| ${c.name} | ${medians.map((m) => `${m.toFixed(1)} ms`).join(' | ')} | ${ratios.map((r) => change(r, Number(spreadPercent))).join(', ')} | ${spreadPercent}% | ${same ? 'Identical' : '**Changed**'} |`);
+  rows.push(`| ${c.name} | ${medians.map((m) => m.toFixed(1)).join(' | ')} | ${ratios.map((r) => change(r, Number(spreadPercent))).join(' | ')} | ${spreadPercent}% | ${same ? 'Identical' : '**Changed**'} |`);
   if (paired) {
     // Compare trials close together in time. Keep the existing CI threshold based on medians.
     const pairs = runs.slice(1).map((run) => {
       const delta = run.times.map((t, i) => t / runs[0].times[i] - 1);
       return `${pct(median(delta))} (${delta.filter((d) => d < 0).length}/${samples})`;
     });
-    rows.push(`| Median paired change (faster runs) | Baseline | ${pairs.join(' | ')} | | | |`);
+    rows.push(`| Median paired change (faster runs) | Baseline | ${pairs.join(' | ')}${tail}`);
   }
   if (c.series) {
     if (pixels) {
       const diffs = runs.slice(1).map((r) => `${r.changed} / ${r.maxRgba} / ${r.maxPremul}`);
-      rows.push(`| Changed pixels / max difference (RGBA / premultiplied) | Baseline | ${diffs.join(' | ')} | | | |`);
+      rows.push(`| Changed pixels / max difference (RGBA / premultiplied) | Baseline | ${diffs.join(' | ')}${tail}`);
     }
-    rows.push(`| Time to first tile including initialization | ${runs.map((r) => `${median(r.first).toFixed(1)} ms`).join(' | ')} | | | |`);
-    rows.push(`| ${tiles} tiles total | ${medians.map((m) => `${(m * tiles).toFixed(1)} ms`).join(' | ')} | | | |`);
-    rows.push(`| Peak WASM memory | ${runs.map((r) => r.peak ? mib(r.peak) : '-').join(' | ')} | | | |`);
+    rows.push(`| Time to first tile including initialization | ${runs.map((r) => `${median(r.first).toFixed(1)} ms`).join(' | ')}${tail}`);
+    rows.push(`| ${tiles} tiles total | ${medians.map((m) => `${(m * tiles).toFixed(1)} ms`).join(' | ')}${tail}`);
+    rows.push(`| Peak WASM memory | ${runs.map((r) => r.peak ? mib(r.peak) : '-').join(' | ')}${tail}`);
   }
 }
 if (omt) {
@@ -441,19 +449,20 @@ if (omt) {
 }
 if (loaded.some((v) => v.wasm)) {
   const sizes = loaded.map((v) => (v.wasm ? statSync(v.wasm).size : 0));
-  const cell = (xs: number[], f: (x: number) => string) => `| ${xs.map((x) => (x ? f(x) : '-')).join(' | ')} | | | |`;
-  rows.push(`| WASM size ${cell(sizes, (b) => `${(b / 1e6).toFixed(3)} MB`)}`);
-  rows.push(`| Peak WASM memory ${cell(memory, mib)}`);
+  const cell = (xs: number[], f: (x: number) => string) => `| ${xs.map((x) => (x ? f(x) : '-')).join(' | ')} |`;
+  tables.overall.push(`| WASM size ${cell(sizes, (b) => `${(b / 1e6).toFixed(3)} MB`)}`);
+  tables.overall.push(`| Peak WASM memory ${cell(memory, mib)}`);
 }
 
 const runtime = loaded.every((v) => v.wasm) ? ' (Wasm)' : '';
-console.log(`## Benchmark${runtime}: ${others.map((v) => v.name).join(', ')} vs ${base.name}${threadCpu ? ' (main thread CPU time)' : ''}
+console.log(`## Benchmark${runtime}: ${loaded[last].name} vs ${against.map((i) => loaded[i].name).join(', ')}${threadCpu ? ' (main thread CPU time)' : ''}
 
-${rows.join('\n')}
+${[['Realistic', tables.realistic], ['Lightweight', tables.lightweight], ['Overall', tables.overall]]
+  .filter(([, rows]) => rows.length > 2).map(([title, rows]) => `### ${title}\n\n${(rows as string[]).join('\n')}`).join('\n\n')}
 
 Median of ${samples} runs per case. ${zeroTtl ? "Each render discards resources and reuses the WASM instance (ttlMs = 0). " : ""}${tileCount
   ? `Each run renders ${tileCount} tiles with one Renderer, repeating the grid as needed. ${paired ? 'The order alternates per tile. ' : ''}Time per tile includes initialization and the first render.`
   : 'After two warmups, each run measures the first render. For neighboring and reuse, it measures time per tile after the first render on the same Renderer. Cases with XYZ counts render every tile with one Renderer (median of up to 5 runs after one warmup); their time per tile includes initialization.'}
 
-Negative changes mean faster rendering. ⚪ Stable covers changes within 5% or the measured spread, whichever is larger. Spread is the largest IQR/median across variants. Beyond that range, 🚀 and 🐢 mark changes of at least 10%. RGBA compares the first run against ${base.name}. Node ${process.version}.`);
+Times are per render in ms. Negative changes mean faster rendering: ⚪ stable (within 5% or the measured spread, whichever is larger), 🟢 faster, 🚀 at least 10% faster, 🟠 slower, 🐢 at least 10% slower. Spread is the largest IQR/median across variants. RGBA compares the first run against ${base.name}. Node ${process.version}.`);
 process.exitCode = regressions && !reportOnly ? 1 : 0;
