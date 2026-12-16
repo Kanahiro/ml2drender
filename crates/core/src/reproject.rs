@@ -1036,6 +1036,43 @@ mod tests {
     }
 
     #[test]
+    fn transverse_mercator_fills_both_world_copies_of_a_wide_view() {
+        // UTM 54N from its central meridian (141°E) on the equator to ~42°N and ~190°E: z1 ocean tiles,
+        // west and east of 180°. The east one, cut at 39°W, must not be joined along that antimeridian
+        // (a slit beyond the pole) nor reach far out where the series diverge.
+        let e = 4_664_502.6;
+        let view = ProjectedView {
+            projjson: test_crs::projected(
+                "Transverse Mercator",
+                test_crs::WGS84,
+                &[("Longitude of natural origin", 141.0), ("Scale factor at natural origin", 0.9996)],
+            ),
+            bbox: [0.0, 0.0, e, e],
+            bearing: 0.0,
+            width: 256,
+            height: 256,
+            pixel_ratio: 1.0,
+            margin: 0,
+            tiled: true,
+        };
+        let (warp, _) = Warp::new(&view).unwrap();
+        let m = |lng: f64, lat: f64| [tile::mercator_x(lng), tile::mercator_y(lat)];
+        let area = |r: &[[i32; 2]]| {
+            r.windows(2).map(|w| w[0][0] as i64 * w[1][1] as i64 - w[1][0] as i64 * w[0][1] as i64).sum::<i64>() / 2
+        };
+        let total: i64 = [0.0, 180.0]
+            .iter()
+            .flat_map(|&w| {
+                let ring = vec![m(w, 85.0), m(w + 180.0, 85.0), m(w + 180.0, -3.0), m(w, -3.0), m(w, 85.0)];
+                warp.project(mvt::GeomType::Polygon, vec![ring], 1.0 / 64.0, 4096.0, 128.0)
+            })
+            .map(|r| area(&r))
+            .sum();
+        let full = 4352 * 4352;
+        assert!((total - full).abs() < full / 100, "{total} of {full}");
+    }
+
+    #[test]
     fn polygons_cut_at_the_antimeridian_do_not_fold_back_along_it() {
         // A world of Equal Earth, and a ring (MVT orientation) across 180° with a bay from the west
         // that reaches past it: clipped, its crossings (60°, -60°, 20°, 30°) join back and forth
