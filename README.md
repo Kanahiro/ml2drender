@@ -39,7 +39,7 @@ pip install ml2drender         # Python
 |---|---|---|
 | [`@ml2drender/wasm`](#javascript-api) | browsers, Node.js, Deno, Cloudflare Workers | Everything below: fetching, Web Mercator and projected views, reprojected sources for GL JS. |
 | [`@ml2drender/node`](https://github.com/Kanahiro/ml2drender/tree/main/packages/ml2drender-node#readme) | Node.js (Linux, macOS, Windows) | The same [JavaScript API](#javascript-api) (without the `wasm` option), on a native addon: renders and encodes run in parallel on libuv's thread pool, off the JS thread. |
-| [`ml2drender` on PyPI](https://github.com/Kanahiro/ml2drender/tree/main/crates/python#readme) | CPython 3.11+ (Linux, macOS, Windows) | Async HTTP fetching with HTTPX by default, with an optional async `load(url)` callback. Web Mercator cameras; boxes, tiles and cameras of a projected CRS. |
+| [`ml2drender` on PyPI](https://github.com/Kanahiro/ml2drender/tree/main/crates/python#readme) | CPython 3.11+ (Linux, macOS, Windows) | The same API as the JavaScript packages, with Python names (`MapRenderer(style)`, `await renderer.render_tile(Tile(z, x, y))`…). Async HTTP fetching with HTTPX by default, with an optional async `load_resource(url)` callback. |
 
 All three draw with the same Rust core. To build from source, see [Development](#development).
 
