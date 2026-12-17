@@ -34,8 +34,8 @@ const variants = args.map((arg) => {
 if (variants.length < 2) throw new Error('usage: node scripts/bench.ts base=<checkout>[:<wasm>] head=<checkout>[:<wasm>] [--samples N] [--threshold R] [--png dir]');
 
 interface View {center: [number, number]; zoom: number; bearing?: number; width: number; height: number; pixelRatio?: number; margin?: number}
-// Base checkouts may predate RenderedImage.toPng() and renderView().
-interface Renderer {renderView?(view: View): Promise<{data: Uint8ClampedArray; toPng?(): Uint8Array}>; render?(view: View): Promise<{data: Uint8ClampedArray; toPng?(): Uint8Array}>; renderPng?(view: View): Promise<Uint8Array>; projected?(crs: object): {renderView(view: View): Promise<{data: Uint8ClampedArray; toPng?(): Uint8Array}>}}
+// Base checkouts may predate RenderedImage.toPng() (synchronous before 0.8) and renderView().
+interface Renderer {renderView?(view: View): Promise<{data: Uint8ClampedArray; toPng?(): Uint8Array | Promise<Uint8Array>}>; render?(view: View): Promise<{data: Uint8ClampedArray; toPng?(): Uint8Array | Promise<Uint8Array>}>; renderPng?(view: View): Promise<Uint8Array>; projected?(crs: object): {renderView(view: View): Promise<{data: Uint8ClampedArray; toPng?(): Uint8Array | Promise<Uint8Array>}>}}
 // With `crs`, a projected view (`MapRenderer.projected(crs).renderView`) of the same camera.
 const draw = (r: Renderer, view: View, crs?: object) => crs ? r.projected!(crs).renderView(view) : r.renderView ? r.renderView(view) : r.render!(view);
 interface Api {MapRenderer: {init(style: object, options: object): Promise<Renderer>; prototype: Renderer}}
@@ -177,7 +177,10 @@ for (const c of cases) {
     }
   }
   runs.forEach((run, i) => {
-    const wasm = (run.renderer as unknown as {wasm?: {memory: WebAssembly.Memory}}).wasm;
+    // The WASM instance: in the renderer's backend since 0.8, in the renderer itself before.
+    type Instance = {wasm?: {memory: WebAssembly.Memory}};
+    const owner = run.renderer as unknown as Instance & {backend?: Instance};
+    const wasm = owner.backend?.wasm ?? owner.wasm;
     memory[i] = Math.max(memory[i], wasm?.memory.buffer.byteLength ?? 0);
   });
   if (pngDir) {
@@ -185,7 +188,7 @@ for (const c of cases) {
     const view = (c.then ?? [c.view]).at(-1)!;
     for (const [i, run] of runs.entries()) {
       const r = run.renderer!;
-      const png = r.renderPng && !c.crs ? await r.renderPng(view) : (await draw(r, view, c.crs)).toPng!();
+      const png = r.renderPng && !c.crs ? await r.renderPng(view) : await (await draw(r, view, c.crs)).toPng!();
       writeFileSync(join(pngDir, `${c.name.replace(/[^\w.-]+/g, '_')}.${loaded[i].name}.png`), png);
     }
   }

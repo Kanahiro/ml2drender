@@ -16,8 +16,8 @@
   "exports": "./src/index.ts",
   "publishConfig": {
     "exports": {
-      "types": "./dist/index.d.ts",
-      "default": "./dist/index.js"
+      "types": "./dist/ml2drender-node/src/index.d.ts",
+      "default": "./dist/ml2drender-node/src/index.js"
     }
   },
   "files": [
