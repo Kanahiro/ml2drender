@@ -2,14 +2,22 @@
 
 pub mod dem;
 pub mod heatmap;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod libm4;
 mod line;
 mod pattern;
 pub mod raster;
 pub mod raster_layer;
+#[cfg(any(
+    all(target_arch = "wasm32", target_feature = "simd128"),
+    target_arch = "x86_64",
+    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
+))]
+mod simd;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub(crate) mod x4;
 
-use crate::expression::{self as ex, CanonicalTileId, Object, Value};
+use crate::expression::{self as ex, CanonicalTileId, Value};
 use crate::hash::HashMap;
 use crate::mvt::{self, GeomType};
 use crate::style::{Layer, PropValue};
@@ -23,6 +31,9 @@ pub const EXTENT: f64 = 8192.0;
 /// Longest segment (tile units) of lines and polygon rings drawn into a projected output, where
 /// projected segments curve.
 const PROJECTED_SEGMENT: f64 = EXTENT / 32.0;
+/// Margin around a tile (tile units) and cells a side of the grid `Ctx::smooth_tile` checks.
+const SMOOTH_BUFFER: f64 = EXTENT / 4.0;
+const SMOOTH_GRID: usize = 24;
 
 /// Most a projected segment's midpoint may stray from its projected chord's, in output pixels.
 pub const BEND_PX: f64 = 0.25;
@@ -44,6 +55,19 @@ fn mid(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
 /// (the last on the map, by bisection), so that what is drawn of it, which ends at its last point on
 /// the map, reaches the edge.
 pub fn densify(line: &[[f64; 2]], max: f64, tol: f64, project: impl Fn([f64; 2]) -> [f64; 2]) -> Vec<[f64; 2]> {
+    let mut out = Vec::with_capacity(line.len());
+    densify_into(&mut out, line.iter().copied(), max, tol, project);
+    out
+}
+
+// Each call starts a new path, even when the destination already contains other paths.
+fn densify_into(
+    out: &mut Vec<[f64; 2]>,
+    line: impl Iterator<Item = [f64; 2]>,
+    max: f64,
+    tol: f64,
+    project: impl Fn([f64; 2]) -> [f64; 2],
+) {
     type P = ([f64; 2], [f64; 2]);
     fn bend(a: P, b: P, depth: u32, tol: f64, project: &impl Fn([f64; 2]) -> [f64; 2], out: &mut Vec<[f64; 2]>) {
         let m = mid(a.0, b.0);
@@ -57,7 +81,6 @@ pub fn densify(line: &[[f64; 2]], max: f64, tol: f64, project: impl Fn([f64; 2])
         out.push(m);
         bend((m, pm), b, depth - 1, tol, project, out);
     }
-    let mut out = Vec::with_capacity(line.len());
     let mut prev: Option<P> = None;
     let mut push = |p: [f64; 2], out: &mut Vec<[f64; 2]>| {
         let q = (p, project(p));
@@ -87,29 +110,29 @@ pub fn densify(line: &[[f64; 2]], max: f64, tol: f64, project: impl Fn([f64; 2])
         out.push(p);
         prev = Some(q);
     };
-    for (i, &p) in line.iter().enumerate() {
-        if let Some(&a) = i.checked_sub(1).map(|j| &line[j]) {
+    let mut previous = None::<[f64; 2]>;
+    for p in line {
+        if let Some(a) = previous.replace(p) {
             let n = (((p[0] - a[0]).powi(2) + (p[1] - a[1]).powi(2)).sqrt() / max).ceil() as usize;
             for k in 1..n {
                 let t = k as f64 / n as f64;
-                push([a[0] + (p[0] - a[0]) * t, a[1] + (p[1] - a[1]) * t], &mut out);
+                push([a[0] + (p[0] - a[0]) * t, a[1] + (p[1] - a[1]) * t], out);
             }
         }
-        push(p, &mut out);
+        push(p, out);
     }
-    out
 }
 
 /// Splits every triangle edge longer than `max` at its midpoint (appended to `points`) until none
 /// is, for projections that curve them. An edge is split the same way in both of its triangles, so
 /// the mesh stays free of T-junctions (and of cracks between triangles).
-fn subdivide(points: &mut Vec<[f64; 2]>, triangles: &[usize], max: f64) -> Vec<usize> {
+fn subdivide(points: &mut Vec<[f64; 2]>, start: usize, triangles: &[usize], max: f64) -> Vec<usize> {
     let mut mids: HashMap<(usize, usize), usize> = HashMap::default();
     let mut out = Vec::with_capacity(triangles.len());
     let mut todo: Vec<[usize; 3]> = triangles.as_chunks::<3>().0.iter().map(|t| [t[0], t[1], t[2]]).collect();
     while let Some(t) = todo.pop() {
         let long = |a: usize, b: usize, points: &[[f64; 2]]| {
-            let (p, q) = (points[a], points[b]);
+            let (p, q) = (points[start + a], points[start + b]);
             (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) > max * max
         };
         // Edge i runs from t[i] to t[(i + 1) % 3].
@@ -127,9 +150,9 @@ fn subdivide(points: &mut Vec<[f64; 2]>, triangles: &[usize], max: f64) -> Vec<u
         }
         let mut mid = |a: usize, b: usize, points: &mut Vec<[f64; 2]>| {
             *mids.entry((a.min(b), a.max(b))).or_insert_with(|| {
-                let (p, q) = (points[a], points[b]);
+                let (p, q) = (points[start + a], points[start + b]);
                 points.push([(p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0]);
-                points.len() - 1
+                points.len() - start - 1
             })
         };
         // Rotate so that the split edges come first: (a, b) and, then, (b, c).
@@ -156,24 +179,62 @@ fn subdivide(points: &mut Vec<[f64; 2]>, triangles: &[usize], max: f64) -> Vec<u
     out
 }
 
-/// A feature's lines or rings in `tile` as drawn with `ctx`: split for a projected output (see
-/// `densify`). Rings that leave the map follow its edge (`edge_triangles`).
-pub fn drawn_geometry<'a>(
-    ctx: &Ctx,
-    tile: &RenderTile,
-    geometry: &'a [Vec<[f64; 2]>],
-) -> std::borrow::Cow<'a, [Vec<[f64; 2]>]> {
-    match ctx.tile_to_crs(tile) {
-        Some((project, tol)) => {
-            geometry.iter().map(|l| densify(l, PROJECTED_SEGMENT, tol, &project)).collect::<Vec<_>>().into()
+/// Reused across the sorted features of one line or fill bucket.
+#[derive(Default)]
+struct BucketPaths {
+    points: Vec<[f64; 2]>,
+    offsets: Vec<u32>,
+}
+
+fn scale_point(p: &[i32; 2], scale: f64) -> [f64; 2] {
+    [(p[0] as f64 * scale).round(), (p[1] as f64 * scale).round()]
+}
+
+impl BucketPaths {
+    fn load(&mut self, ctx: &Ctx, tf: &TileFeatures, f: &BucketFeature) {
+        self.points.clear();
+        self.offsets.clear();
+        self.offsets.push(0);
+        let scale = EXTENT / tf.layer.extent as f64;
+        let geometry = &tf.layer.features[f.index].geometry;
+        let projection = ctx.tile_to_crs(&tf.tile);
+        if projection.is_none()
+            && let mvt::Geometry::Packed(packed) = geometry
+            && packed.cached().is_none()
+        {
+            // The decoder rolls both buffers back on malformed geometry.
+            let _ = packed
+                .raw()
+                .append_paths_with_transform(&mut self.points, &mut self.offsets, |p| scale_point(&p, scale));
+            return;
         }
-        None => geometry.into(),
+        for line in geometry.iter() {
+            let scaled = line.iter().map(|p| scale_point(p, scale));
+            if let Some((project, tol)) = &projection {
+                densify_into(&mut self.points, scaled, PROJECTED_SEGMENT, *tol, project);
+            } else {
+                self.points.extend(scaled);
+            }
+            self.offsets.push(u32::try_from(self.points.len()).expect("too many bucket vertices"));
+        }
     }
+
+    fn iter(&self) -> impl ExactSizeIterator<Item = &[[f64; 2]]> {
+        self.offsets.windows(2).map(|pair| &self.points[pair[0] as usize..pair[1] as usize])
+    }
+
+    fn path(&self, i: usize) -> &[[f64; 2]] {
+        &self.points[self.offsets[i] as usize..self.offsets[i + 1] as usize]
+    }
+}
+
+struct TileMatches {
+    selection: Rc<crate::style::Selection>,
+    matches: ex::plan::Matches,
 }
 
 pub struct Ctx<'a> {
     pub transform: &'a Transform,
-    pub global_state: &'a Rc<Object>,
     pub images: &'a HashMap<String, Rc<crate::sprite::StyleImage>>,
     // A context borrows one immutable transform and lives for one render. Keeping the
     // cache here avoids stale masks after a camera clamp or a change in resolved tiles.
@@ -184,11 +245,27 @@ pub struct Ctx<'a> {
     dems: RefCell<HashMap<String, Rc<Vec<Option<dem::DemTile>>>>>,
     /// `rotations` by tile.
     rotations: RefCell<HashMap<RenderTile, Rc<RotationGrid>>>,
+    /// One result per source layer and tile. RenderTile includes the filter zoom.
+    filter_matches: RefCell<HashMap<(usize, RenderTile), TileMatches>>,
+    /// `smooth_tile` by tile.
+    smooth_tiles: RefCell<HashMap<RenderTile, bool>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum BucketKey {
+    Geometry { layout: usize, crs: Option<u64> },
+    Symbol { layout: usize, wrap: i32, pixel_ratio: u64, tiled: bool },
+}
+
+impl BucketKey {
+    pub(crate) fn geometry(layer: &Layer, ctx: &Ctx) -> Self {
+        Self::Geometry { layout: layer.layout_group_index(), crs: ctx.transform.crs_key() }
+    }
 }
 
 /// Camera-independent bucket data of one tile, by layout group. It lives as long as the tile's
 /// data stays cached, so later renders of other views reuse it.
-pub type TileBuckets = RefCell<HashMap<String, Rc<dyn std::any::Any>>>;
+pub type TileBuckets = RefCell<HashMap<BucketKey, Rc<dyn std::any::Any>>>;
 
 /// A tile's features for one style layer, with its clip mask.
 pub struct TileFeatures<'a> {
@@ -200,25 +277,33 @@ pub struct TileFeatures<'a> {
 }
 
 impl TileFeatures<'_> {
+    pub(crate) fn scaled_geometry(&self, index: usize) -> Vec<Vec<[f64; 2]>> {
+        let scale = EXTENT / self.layer.extent as f64;
+        self.layer.features[index]
+            .geometry
+            .iter()
+            .map(|line| line.iter().map(|p| scale_point(p, scale)).collect())
+            .collect()
+    }
+
     /// `build`'s result for `layer` in this tile, shared by its layout group. It must depend
     /// only on the tile, the layer's source data and layout, and the CRS `ctx` projects to, if any
     /// (geometry is split for it then), not on paint or the camera: it is reused across layers and renders.
     pub fn bucket<T: 'static>(&self, layer: &Layer, ctx: &Ctx, build: impl FnOnce() -> T) -> Rc<T> {
-        if let Some(crs) = ctx.transform.crs_key() {
-            return self.bucket_keyed(&format!("{}\0{crs:x}", layer.layout_group), build);
-        }
-        self.bucket_keyed(&layer.layout_group, build)
+        self.bucket_keyed(BucketKey::geometry(layer, ctx), build)
     }
 
     /// `bucket` under an explicit key, for buckets that also depend on more than the tile's data
     /// region and layout (e.g. the world copy or the pixel ratio).
-    pub fn bucket_keyed<T: 'static>(&self, key: &str, build: impl FnOnce() -> T) -> Rc<T> {
-        let Some(cache) = self.buckets else { return Rc::new(build()) };
-        if let Some(Ok(b)) = cache.borrow().get(key).map(|b| Rc::clone(b).downcast::<T>()) {
+    pub fn bucket_keyed<T: 'static>(&self, key: BucketKey, build: impl FnOnce() -> T) -> Rc<T> {
+        let Some(cache) = self.buckets else {
+            return Rc::new(build());
+        };
+        if let Some(Ok(b)) = cache.borrow().get(&key).map(|b| Rc::clone(b).downcast::<T>()) {
             return b;
         }
         let b = Rc::new(build());
-        cache.borrow_mut().insert(key.to_string(), b.clone());
+        cache.borrow_mut().insert(key, b.clone());
         b
     }
 }
@@ -250,16 +335,18 @@ impl RotationGrid {
 /// A fill layer's polygons in one tile, triangulated.
 struct FillBucket {
     features: Vec<BucketFeature>,
-    /// Per polygon feature (by index into `features`): its polygons.
-    polygons: Vec<(usize, Vec<FillPolygon>)>,
+    groups: Vec<(usize, std::ops::Range<usize>)>,
+    polygons: Vec<FillPolygon>,
+    points: Vec<[f64; 2]>,
+    ring_lens: Vec<usize>,
+    /// Indices are relative to each polygon's slice of points.
+    triangles: Vec<usize>,
 }
 
 struct FillPolygon {
-    /// Ring vertices, concatenated (exterior first), in tile units.
-    points: Vec<[f64; 2]>,
-    ring_lens: Vec<usize>,
-    /// `earcut` indices into `points`.
-    triangles: Vec<usize>,
+    points: std::ops::Range<usize>,
+    ring_lens: std::ops::Range<usize>,
+    triangles: std::ops::Range<usize>,
     /// Whether a ring leaves the projected output's map (e.g. through an azimuthal projection's
     /// antipode, which spreads over its outline): triangles cannot follow the edge there, so the
     /// polygon is triangulated on screen instead, along the edge (`Warp::project_screen`).
@@ -268,56 +355,71 @@ struct FillPolygon {
 
 impl FillBucket {
     fn new(layer: &Layer, ctx: &Ctx, tf: &TileFeatures) -> Self {
-        let features = ctx.bucket_features(layer, tf, Some("fill-sort-key"));
+        let features = ctx.filtered_features(layer, tf, Some("fill-sort-key"), false);
+        let mut rings = BucketPaths::default();
         let mut earcut = earcut::Earcut::new();
-        let polygons = features
-            .iter()
-            .enumerate()
-            // MapLibre fills any geometry as rings (a line too); points have no area.
-            .filter(|(_, f)| f.ty != GeomType::Point)
-            .map(|(i, f)| {
-                let rings = drawn_geometry(ctx, &tf.tile, &f.geometry);
-                let polygons = classify_ring_indices(&rings, 500)
-                    .into_iter()
-                    .map(|polygon| {
-                        let polygon: Vec<&Vec<[f64; 2]>> = polygon.into_iter().map(|i| &rings[i]).collect();
-                        let len = polygon.iter().map(|r| r.len()).sum();
-                        let mut points: Vec<[f64; 2]> = Vec::with_capacity(len);
-                        let mut holes = Vec::with_capacity(polygon.len().saturating_sub(1));
-                        for (i, ring) in polygon.iter().enumerate() {
-                            if i > 0 {
-                                holes.push(points.len());
-                            }
-                            points.extend_from_slice(ring);
-                        }
-                        let mut triangles = Vec::new();
-                        earcut.earcut(points.iter().copied(), &holes, &mut triangles);
-                        triangles.shrink_to_fit();
-                        let mut edge = false;
-                        if let Some((project, _)) = ctx.tile_to_crs(&tf.tile) {
-                            // Long interior edges curve in a projected output too (after the rings' points).
-                            triangles = subdivide(&mut points, &triangles, PROJECTED_SEGMENT);
-                            let crs: Vec<[f64; 2]> = points.iter().map(|&p| project(p)).collect();
-                            edge = crs.iter().any(|p| !p[0].is_finite())
-                                || triangles.as_chunks::<3>().0.iter().any(|t| {
-                                    (0..3).any(|i| {
-                                        let (a, b) = (t[i], t[(i + 1) % 3]);
-                                        bent(&project, points[a], points[b], crs[a], crs[b], 0.0)
-                                    })
-                                });
-                        }
-                        FillPolygon { points, ring_lens: polygon.iter().map(|r| r.len()).collect(), triangles, edge }
-                    })
-                    .collect();
-                (i, polygons)
-            })
-            .collect();
-        // Only the triangulated polygons are drawn.
-        let mut features = features;
-        for f in &mut features {
-            f.geometry = Vec::new();
+        let mut holes = Vec::new();
+        let mut groups = Vec::new();
+        let mut polygons = Vec::new();
+        let mut points = Vec::new();
+        let mut ring_lens = Vec::new();
+        let mut triangles = Vec::new();
+        let mut indices = Vec::new();
+        let projection = ctx.tile_to_crs(&tf.tile);
+        for (i, f) in features.iter().enumerate() {
+            if f.ty == GeomType::Point {
+                continue;
+            }
+            rings.load(ctx, tf, f);
+            let first = polygons.len();
+            for polygon in classify_paths(rings.iter(), 500) {
+                let start = points.len();
+                let ring_start = ring_lens.len();
+                holes.clear();
+                for (k, j) in polygon.into_iter().enumerate() {
+                    if k != 0 {
+                        holes.push(points.len() - start);
+                    }
+                    let ring = rings.path(j);
+                    ring_lens.push(ring.len());
+                    points.extend_from_slice(ring);
+                }
+                indices.clear();
+                earcut.earcut_slice(&points[start..], &holes, &mut indices);
+                let mut edge = false;
+                if let Some((project, _)) = &projection {
+                    // Subdivision appends vertices after the rings. Keep indices local.
+                    indices = subdivide(&mut points, start, &indices, PROJECTED_SEGMENT);
+                    let local = &points[start..];
+                    // Only skip checks inside the area sampled by `Ctx::smooth_tile`.
+                    let near = |p: &[f64; 2]| p.iter().all(|v| (-SMOOTH_BUFFER..=EXTENT + SMOOTH_BUFFER).contains(v));
+                    if local.iter().all(near) && ctx.smooth_tile(&tf.tile) {
+                        edge = bent_short_edge(local, &indices, project);
+                    } else {
+                        let crs: Vec<_> = local.iter().map(|&p| project(p)).collect();
+                        edge = crs.iter().any(|p| !p[0].is_finite())
+                            || indices.as_chunks::<3>().0.iter().any(|t| {
+                                (0..3).any(|i| {
+                                    let (a, b) = (t[i], t[(i + 1) % 3]);
+                                    bent(project, local[a], local[b], crs[a], crs[b], 0.0)
+                                })
+                            });
+                    }
+                }
+                let tri_start = triangles.len();
+                triangles.extend_from_slice(&indices);
+                polygons.push(FillPolygon {
+                    points: start..points.len(),
+                    ring_lens: ring_start..ring_lens.len(),
+                    triangles: tri_start..triangles.len(),
+                    edge,
+                });
+            }
+            groups.push((i, first..polygons.len()));
         }
-        Self { features, polygons }
+        points.shrink_to_fit();
+        triangles.shrink_to_fit();
+        Self { features, groups, polygons, points, ring_lens, triangles }
     }
 }
 
@@ -332,20 +434,59 @@ pub struct BucketFeature {
 }
 
 impl<'a> Ctx<'a> {
-    pub fn new(
-        transform: &'a Transform,
-        global_state: &'a Rc<Object>,
-        images: &'a HashMap<String, Rc<crate::sprite::StyleImage>>,
-    ) -> Self {
+    pub fn new(transform: &'a Transform, images: &'a HashMap<String, Rc<crate::sprite::StyleImage>>) -> Self {
         Self {
             transform,
-            global_state,
             images,
             masks: RefCell::new(HashMap::default()),
             tiles_inside: RefCell::new(HashMap::default()),
             dems: RefCell::new(HashMap::default()),
             rotations: RefCell::default(),
+            filter_matches: RefCell::default(),
+            smooth_tiles: RefCell::default(),
         }
+    }
+
+    fn smooth_tile(&self, tile: &RenderTile) -> bool {
+        *self
+            .smooth_tiles
+            .borrow_mut()
+            .entry(*tile)
+            .or_insert_with(|| self.transform.warp().is_some_and(|warp| Self::grid_is_smooth(warp, tile)))
+    }
+
+    /// Estimate smoothness across the buffered tile. Sample chords twice as long as
+    /// PROJECTED_SEGMENT and allow 1/16 relative midpoint deviation (1/4 in bent).
+    /// Known projection joins and failed samples keep the per-polygon checks.
+    fn grid_is_smooth(warp: &'a crate::reproject::Warp, tile: &RenderTile) -> bool {
+        let project = Self::tile_projector(warp, tile);
+        // The grid can miss a jump at a latitude band boundary, even for very short edges.
+        let id = tile.canonical;
+        let ntiles = (1u64 << id.z) as f64;
+        let pad = SMOOTH_BUFFER / EXTENT;
+        let y = id.y as f64;
+        if warp.crosses_latitude_join((y - pad) / ntiles, (y + 1.0 + pad) / ntiles) {
+            return false;
+        }
+        let n = SMOOTH_GRID;
+        let step = (EXTENT + 2.0 * SMOOTH_BUFFER) / n as f64;
+        let at = |i: usize, j: usize| [i as f64 * step - SMOOTH_BUFFER, j as f64 * step - SMOOTH_BUFFER];
+        let grid: Vec<[f64; 2]> =
+            (0..=n).flat_map(|j| (0..=n).map(move |i| (i, j))).map(|(i, j)| project(at(i, j))).collect();
+        if grid.iter().any(|p| !(p[0].is_finite() && p[1].is_finite())) {
+            return false;
+        }
+        let straight = |(i0, j0): (usize, usize), (i1, j1): (usize, usize)| {
+            let (a, b) = (grid[j0 * (n + 1) + i0], grid[j1 * (n + 1) + i1]);
+            let [x0, y0] = at(i0, j0);
+            let [x1, y1] = at(i1, j1);
+            let m = project([(x0 + x1) / 2.0, (y0 + y1) / 2.0]);
+            let d = [(a[0] + b[0]) / 2.0 - m[0], (a[1] + b[1]) / 2.0 - m[1]];
+            let len2 = (b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2);
+            len2 > 0.0 && 256.0 * (d[0] * d[0] + d[1] * d[1]) <= len2
+        };
+        (0..=n).all(|j| (0..n).all(|i| straight((i, j), (i + 1, j)) && straight((j, i), (j, i + 1))))
+            && (0..n).all(|j| (0..n).all(|i| straight((i, j), (i + 1, j + 1))))
     }
 
     /// `Transform::local_frame`'s rotations over a tile (see `RotationGrid`), built once per render.
@@ -393,11 +534,15 @@ impl<'a> Ctx<'a> {
     /// meridian (on the map), whatever the camera (it is for buckets, which outlive it).
     pub fn tile_to_crs(&self, tile: &RenderTile) -> Option<(impl Fn([f64; 2]) -> [f64; 2] + use<'a>, f64)> {
         let warp = self.transform.warp()?;
+        let project = Self::tile_projector(warp, tile);
+        Some((project, warp.css_pixel(tile.overscaled_z as f64) * BEND_PX))
+    }
+
+    fn tile_projector(warp: &'a crate::reproject::Warp, tile: &RenderTile) -> impl Fn([f64; 2]) -> [f64; 2] + use<'a> {
         let n = (1u64 << tile.canonical.z) as f64;
         let (x, y) = (tile.canonical.x as f64, tile.canonical.y as f64);
         let shift = warp.central_x().map_or(0.0, |c| (c - (x + 0.5) / n).round());
-        let project = move |p: [f64; 2]| warp.world_to_crs([(x + p[0] / EXTENT) / n + shift, (y + p[1] / EXTENT) / n]);
-        Some((project, warp.css_pixel(tile.overscaled_z as f64) * BEND_PX))
+        move |p: [f64; 2]| warp.world_to_crs([(x + p[0] / EXTENT) / n + shift, (y + p[1] / EXTENT) / n])
     }
 
     /// Tile units (EXTENT) → world CSS pixels.
@@ -480,43 +625,68 @@ impl<'a> Ctx<'a> {
         sort_key_prop: Option<&str>,
         with_geometry: bool,
     ) -> Vec<BucketFeature> {
+        if tf.layer.features.is_empty() {
+            return Vec::new();
+        }
         let zoom = tf.tile.overscaled_z as f64;
-        let scale = EXTENT / tf.layer.extent as f64;
-        let canonical = Some(Self::canonical(&tf.tile));
+        let canonical = Self::canonical(&tf.tile);
         let mut out = Vec::new();
-        for (index, f) in tf.layer.features.iter().enumerate() {
-            let scale_geometry = || -> Vec<Vec<[f64; 2]>> {
-                f.geometry
-                    .iter()
-                    .map(|l| l.iter().map(|p| [(p[0] as f64 * scale).round(), (p[1] as f64 * scale).round()]).collect())
-                    .collect()
-            };
+        let filter = layer.filter().map(AsRef::as_ref);
+        let geometry_type = |ty| match ty {
+            mvt::GeomType::Unknown => ex::GeometryType::Unknown,
+            mvt::GeomType::Point => ex::GeometryType::Point,
+            mvt::GeomType::LineString => ex::GeometryType::LineString,
+            mvt::GeomType::Polygon => ex::GeometryType::Polygon,
+        };
+        let mut prepare = |index: usize, accepted: bool| {
+            let f = &tf.layer.features[index];
+            let scale_geometry = || tf.scaled_geometry(index);
             // Most filters only inspect properties. Avoid allocating and transforming
             // geometry for rejected features; geometry expressions still see EXTENT units.
-            let geometry = layer.needs_geometry.then(scale_geometry);
-            let feature = ex::Feature {
-                id: f.id.clone(),
-                geom_type: Some(f.ty.name()),
-                properties: f.properties.clone(),
-                geometry: geometry.clone(),
-            };
-            if let Some(filter) = &layer.filter {
-                let mut ctx = ex::EvalCtx {
-                    globals: ex::Globals { zoom, global_state: Some(self.global_state.clone()), ..Default::default() },
-                    feature: Some(&feature),
-                    canonical,
-                    ..Default::default()
-                };
-                if !filter.evaluate(&mut ctx).truthy() {
-                    continue;
+            let geometry = layer.needs_geometry().then(scale_geometry);
+            let mut feature = ex::Feature::new(f.properties.clone());
+            feature.id = f.id.as_ref().map(mvt::FeatureId::to_value);
+            feature.geometry_type = Some(geometry_type(f.ty));
+            if let Some(g) = &geometry {
+                feature = feature.with_geometry(g.clone());
+            }
+            if !accepted && let Some(filter) = filter {
+                let ctx = ex::EvalContext::at_zoom(zoom).with_feature(&feature).with_canonical(canonical);
+                if !filter.evaluate(&ctx).is_truthy() {
+                    return;
                 }
             }
             let geometry = if with_geometry { geometry.unwrap_or_else(scale_geometry) } else { Vec::new() };
             let sort_key = match sort_key_prop.map(|p| layer.layout(p)) {
-                Some(p) if !p.is_constant() => num(&p.eval(zoom, Some(&feature), canonical, self.global_state)),
+                Some(p) if !p.is_constant() => {
+                    num(&p.evaluate(&ex::EvalContext::at_zoom(zoom).with_feature(&feature).with_canonical(canonical)))
+                }
                 _ => 0.0,
             };
             out.push(BucketFeature { feature, ty: f.ty, geometry, sort_key, index });
+        };
+        let mut cache = self.filter_matches.borrow_mut();
+        let matched = layer.filter_batch.as_ref().and_then(|batch| {
+            let result = cache.entry((batch.id, tf.tile)).or_insert_with(|| {
+                let display = self.transform.zoom;
+                let selection = batch.group.visible(display);
+                let env = ex::Environment::at_zoom(display).with_filter_zoom(zoom);
+                let matches = selection
+                    .matcher
+                    .scan(&env)
+                    .evaluate_many(&tf.layer.features, |f| (&f.properties, geometry_type(f.ty)));
+                TileMatches { selection, matches }
+            });
+            result.selection.position(batch.slot).map(|i| result.matches.features(i))
+        });
+        if let Some(indices) = matched {
+            for &index in indices {
+                prepare(index, true);
+            }
+        } else {
+            for index in 0..tf.layer.features.len() {
+                prepare(index, false);
+            }
         }
         if sort_key_prop.is_some_and(|p| !layer.layout(p).is_constant()) {
             out.sort_by(|a, b| a.sort_key.partial_cmp(&b.sort_key).unwrap_or(std::cmp::Ordering::Equal));
@@ -533,8 +703,10 @@ impl<'a> Ctx<'a> {
         self.eval(layer.layout(name), f, tile, tile.overscaled_z as f64)
     }
 
-    fn eval(&self, p: &PropValue, f: Option<&BucketFeature>, tile: &RenderTile, zoom: f64) -> Value {
-        p.eval(zoom, f.map(|f| &f.feature), Some(Self::canonical(tile)), self.global_state)
+    pub(crate) fn eval(&self, p: &PropValue, f: Option<&BucketFeature>, tile: &RenderTile, zoom: f64) -> Value {
+        let mut input = ex::EvalContext::at_zoom(zoom).with_canonical(Self::canonical(tile));
+        input.set_feature(f.map(|f| &f.feature));
+        p.evaluate(&input)
     }
 
     /// `translatePosition` as a world-space (CSS px) offset.
@@ -566,9 +738,7 @@ pub fn num2(v: &Value) -> [f64; 2] {
 /// Premultiplied color times opacity.
 pub fn color(v: &Value, opacity: f64) -> Rgba {
     match v {
-        Value::Color(c) => {
-            [(c.r * opacity) as f32, (c.g * opacity) as f32, (c.b * opacity) as f32, (c.a * opacity) as f32]
-        }
+        Value::Color(c) => c.premultiplied_rgba().map(|v| (v * opacity) as f32),
         _ => [0.0; 4],
     }
 }
@@ -597,7 +767,7 @@ pub fn draw_background(target: &mut Target, layer: &Layer, ctx: &Ctx, raw: &serd
     // A set pattern is cross-faded (evaluated at the integer zoom); with no resolvable image
     // MapLibre skips the layer.
     let image = if raw["paint"].get("background-pattern").is_some() {
-        let v = layer.paint("background-pattern").eval(t.zoom.floor(), None, None, ctx.global_state);
+        let v = layer.paint("background-pattern").evaluate(&ex::EvalContext::at_zoom(t.zoom.floor()));
         match pattern::image_name(&v).and_then(|n| ctx.images.get(&n)) {
             Some(img) => Some(img),
             None => return false,
@@ -742,20 +912,25 @@ pub fn draw_fill(
     let constant_opaque = !has_pattern
         && layer.paint("fill-color").is_constant()
         && layer.paint("fill-opacity").is_constant()
-        && matches!(ctx.paint(layer, "fill-color", None, &tiles.first().map_or(dummy_tile(), |t| t.tile)), Value::Color(c) if c.a == 1.0)
+        && matches!(ctx.paint(layer, "fill-color", None, &tiles.first().map_or(dummy_tile(), |t| t.tile)), Value::Color(c) if c.premultiplied_rgba()[3] == 1.0)
         && tiles.first().is_some_and(|t| num(&ctx.paint(layer, "fill-opacity", None, &t.tile)) == 1.0);
     if pass == Pass::Opaque && !constant_opaque {
         return false;
     }
     let antialias = pass != Pass::Opaque
-        && tiles.first().is_some_and(|t| ctx.paint(layer, "fill-antialias", None, &t.tile).truthy());
+        && tiles.first().is_some_and(|t| ctx.paint(layer, "fill-antialias", None, &t.tile).is_truthy());
     // The layer's opaque interior hides its own outline (the depth test). In `Pass::All`,
     // `covered` records the interior (tile masks are disjoint, so one buffer serves all tiles);
     // in `Pass::Translucent`, the opaque pass recorded it in `Target::occ` as this layer.
     let outline_hidden = constant_opaque && antialias && !has_outline_color;
     let mut covered = vec![false; if outline_hidden && pass == Pass::All { target.w * target.h } else { 0 }];
     let pattern_prop = layer.paint("fill-pattern");
-    // Per tile: its bucket and the features to outline (index into `polygons`, outline paint,
+    // Shared layouts can have different paint, so combine groups only at draw time.
+    let shared_paint = !has_pattern
+        && layer.paint("fill-color").is_feature_constant()
+        && layer.paint("fill-opacity").is_feature_constant()
+        && (!has_outline_color || layer.paint("fill-outline-color").is_feature_constant());
+    // Per tile: its bucket and the features to outline (polygon range, outline paint,
     // and the fill pattern's size if any). The edges are computed again in the outline pass:
     // holding them meanwhile took more memory than the buckets.
     let mut prepared = Vec::new();
@@ -767,14 +942,17 @@ pub fn draw_fill(
             ctx.transform.world_to_screen([w[0] + tr[0], w[1] + tr[1]])
         }
     };
-    let vary_of = |tp: &pattern::TilePattern,
+    let mut screen = Vec::new();
+    let mut vary = Vec::new();
+    let vary_of = |vary: &mut Vec<[f32; 2]>,
+                   tp: &pattern::TilePattern,
                    size: Option<[f32; 2]>,
                    points: &[[f64; 2]],
-                   screen: &[[f64; 2]]|
-     -> Vec<[f32; 2]> {
+                   screen: &[[f64; 2]]| {
+        vary.clear();
         match size {
-            Some(size) => points.iter().zip(screen).map(|(p, s)| tp.pos(size, *p, *s)).collect(),
-            None => vec![[0.0; 2]; screen.len()],
+            Some(size) => vary.extend(points.iter().zip(screen).map(|(p, s)| tp.pos(size, *p, *s))),
+            None => vary.resize(screen.len(), [0.0; 2]),
         }
     };
     for tf in tiles {
@@ -782,26 +960,19 @@ pub fn draw_fill(
         let to_screen = screen_of(tf);
         let tp = pattern::TilePattern::new(ctx, &tf.tile);
         let mut outlines = Vec::new();
-        for (j, (i, polygons)) in bucket.polygons.iter().enumerate() {
+        let Some((first, _)) = bucket.groups.first() else { continue };
+        let shared = [(*first, 0..bucket.polygons.len())];
+        let groups = if shared_paint { &shared[..] } else { &bucket.groups };
+        for (i, polygons) in groups {
             let f = &bucket.features[*i];
             let opacity = num(&ctx.paint(layer, "fill-opacity", Some(f), &tf.tile));
             let fill_color = color(&ctx.paint(layer, "fill-color", Some(f), &tf.tile), opacity);
             let paint = if has_pattern {
                 // Cross-faded "to" image: the integer zoom, or the tile zoom when data-driven.
                 let v = if pattern_prop.is_feature_constant() {
-                    pattern_prop.eval(
-                        ctx.transform.zoom.floor(),
-                        None,
-                        Some(Ctx::canonical(&tf.tile)),
-                        ctx.global_state,
-                    )
+                    ctx.eval(pattern_prop, None, &tf.tile, ctx.transform.zoom.floor())
                 } else {
-                    pattern_prop.eval(
-                        tf.tile.overscaled_z as f64,
-                        Some(&f.feature),
-                        Some(Ctx::canonical(&tf.tile)),
-                        ctx.global_state,
-                    )
+                    ctx.eval(pattern_prop, Some(f), &tf.tile, tf.tile.overscaled_z as f64)
                 };
                 let Some(img) = pattern::image_name(&v).and_then(|n| ctx.images.get(&n)) else { continue };
                 FillPaint::Pattern {
@@ -811,6 +982,12 @@ pub fn draw_fill(
                 }
             } else {
                 FillPaint::Color(fill_color)
+            };
+            // A zoom- or feature-dependent color can also be opaque. It
+            // replaces visible pixels but must not write the opaque pass's depth.
+            let opaque = match paint {
+                FillPaint::Color(c) => raster::opaque_pixel(c),
+                FillPaint::Pattern { .. } => None,
             };
             let size = match &paint {
                 FillPaint::Pattern { img, .. } => pattern::display_size(img),
@@ -829,49 +1006,71 @@ pub fn draw_fill(
             // Only patterns read the varying (outlines too: theirs is a color or this pattern).
             let pattern_size = matches!(paint, FillPaint::Pattern { .. }).then_some(size);
             if antialias && opacity >= 0.01 {
-                outlines.push((j, outline_paint, pattern_size));
+                outlines.push((polygons.clone(), outline_paint, pattern_size));
             }
             if opacity < 0.01 || pass == Pass::Translucent {
                 continue;
             }
-            for polygon in polygons {
-                let (screen, triangles) = match ctx.transform.warp().filter(|_| polygon.edge) {
+            for polygon in &bucket.polygons[polygons.clone()] {
+                let points = &bucket.points[polygon.points.clone()];
+                let triangles = match ctx.transform.warp().filter(|_| polygon.edge) {
                     Some(warp) => {
-                        let (screen, triangles) = edge_triangles(ctx, layer, tf, warp, polygon);
-                        (screen, std::borrow::Cow::Owned(triangles))
+                        let (vertices, triangles) =
+                            edge_triangles(ctx, layer, tf, warp, points, &bucket.ring_lens[polygon.ring_lens.clone()]);
+                        screen = vertices;
+                        std::borrow::Cow::Owned(triangles)
                     }
-                    None => (polygon.points.iter().map(|p| to_screen(*p)).collect(), (&polygon.triangles).into()),
+                    None => {
+                        screen.clear();
+                        screen.extend(points.iter().map(|p| to_screen(*p)));
+                        std::borrow::Cow::Borrowed(&bucket.triangles[polygon.triangles.clone()])
+                    }
                 };
                 // Patterns of a projected output take the screen position only.
-                let vary = vary_of(&tp, pattern_size, if polygon.edge { &screen } else { &polygon.points }, &screen);
+                vary_of(&mut vary, &tp, pattern_size, if polygon.edge { &screen } else { points }, &screen);
                 for t in triangles.as_chunks::<3>().0 {
                     let p = [screen[t[0]], screen[t[1]], screen[t[2]]];
                     // Projections keep orientation and bend edges gently, except across a
                     // singularity (e.g. near the antipode of an azimuthal projection, which spreads
                     // a triangle's corners around the rim): its chord triangle would cover the map.
                     if ctx.transform.is_projected() && !polygon.edge {
-                        let tri = [polygon.points[t[0]], polygon.points[t[1]], polygon.points[t[2]]];
+                        let tri = [points[t[0]], points[t[1]], points[t[2]]];
                         if (0..3).any(|i| bent(&to_screen, tri[i], tri[(i + 1) % 3], p[i], p[(i + 1) % 3], BENT_MIN)) {
                             continue;
                         }
                     }
-                    if constant_opaque {
+                    if let Some(px) = opaque {
                         let w = target.w;
-                        let px = raster::opaque_pixel(fill_color);
+                        let [left, top, right, bottom] = target.clip;
                         raster::for_each_run(target.w, target.h, p, |y, x0, x1| {
-                            if let (Some(px), Some(run), true) = (px, tf.mask.rect_run(y, x0, x1), covered.is_empty()) {
-                                target.cover_run(y * w + run.start..y * w + run.end, px);
+                            let (x0, x1) = (x0.max(left), x1.min(right));
+                            if y < top || y >= bottom || x0 >= x1 {
+                                return;
+                            }
+                            if let Some(run) = tf.mask.clip_run(y, x0, x1) {
+                                let range = y * w + run.start..y * w + run.end;
+                                if constant_opaque {
+                                    if !covered.is_empty() {
+                                        covered[range.clone()].fill(true);
+                                    }
+                                    target.cover_run(range, px);
+                                } else {
+                                    target.replace_run(range, px);
+                                }
                                 return;
                             }
                             for x in x0..x1 {
-                                if tf.mask.get(x, y) {
-                                    if let Some(c) = covered.get_mut(y * w + x) {
+                                if !tf.mask.get(x, y) {
+                                    continue;
+                                }
+                                let i = y * w + x;
+                                if constant_opaque {
+                                    if let Some(c) = covered.get_mut(i) {
                                         *c = true;
                                     }
-                                    match px {
-                                        Some(px) => target.cover_pixel(y * w + x, px),
-                                        None => target.cover(y * w + x, fill_color),
-                                    }
+                                    target.cover_pixel(i, px);
+                                } else if target.visible(i) {
+                                    target.px[i] = px;
                                 }
                             }
                         });
@@ -907,18 +1106,20 @@ pub fn draw_fill(
     for (tf, bucket, outlines) in prepared {
         let to_screen = screen_of(tf);
         let tp = pattern::TilePattern::new(ctx, &tf.tile);
-        for (j, paint, pattern_size) in outlines {
-            for polygon in &bucket.polygons[j].1 {
-                let screen: Vec<[f64; 2]> = polygon.points.iter().map(|p| to_screen(*p)).collect();
-                let vary = vary_of(&tp, pattern_size, &polygon.points, &screen);
+        for (range, paint, pattern_size) in outlines {
+            for polygon in &bucket.polygons[range] {
+                let points = &bucket.points[polygon.points.clone()];
+                screen.clear();
+                screen.extend(points.iter().map(|p| to_screen(*p)));
+                vary_of(&mut vary, &tp, pattern_size, points, &screen);
                 let mut start = 0;
-                for &len in &polygon.ring_lens {
+                for &len in &bucket.ring_lens[polygon.ring_lens.clone()] {
                     // An open ring (a line) is closed back to its start (`_ringPathIndices`).
-                    let open = len >= 2 && polygon.points[start] != polygon.points[start + len - 1];
+                    let open = len >= 2 && points[start] != points[start + len - 1];
                     for i in 1..len + open as usize {
                         let (a, b) = (start + i - 1, start + i % len);
                         if ctx.transform.is_projected()
-                            && bent(&to_screen, polygon.points[a], polygon.points[b], screen[a], screen[b], BENT_MIN)
+                            && bent(&to_screen, points[a], points[b], screen[a], screen[b], BENT_MIN)
                         {
                             continue;
                         }
@@ -964,13 +1165,12 @@ fn projected_masks(tiles: &[RenderTile], w: usize, h: usize, world: &[[f64; 2]],
             ((t.canonical.z, t.wrap as i64 * (1i64 << t.canonical.z) + t.canonical.x as i64, t.canonical.y as i64), i)
         })
         .collect();
-    let mut owners = vec![u32::MAX; w * h];
     // Neighboring pixels mostly fall in the same tiles: the last lookup per zoom.
     type Lookup = ((i64, i64), Option<usize>);
     let mut last: Vec<Option<Lookup>> = vec![None; zooms.len()];
-    for (p, m) in world.iter().enumerate() {
+    let owners = world.iter().map(|m| {
         if m[0].is_nan() {
-            continue;
+            return u32::MAX;
         }
         let x = central_x.map_or(m[0], |c| m[0] - (m[0] - c).round());
         let found = zooms.iter().zip(&mut last).find_map(|(&z, last)| {
@@ -985,11 +1185,9 @@ fn projected_masks(tiles: &[RenderTile], w: usize, h: usize, world: &[[f64; 2]],
                 }
             }
         });
-        if let Some(i) = found {
-            owners[p] = i as u32;
-        }
-    }
-    Mask::from_owners(w, h, owners, tiles.len())
+        found.map_or(u32::MAX, |i| i as u32)
+    });
+    Mask::from_owners(w, h, tiles.len(), owners)
 }
 
 pub(crate) fn dummy_tile() -> RenderTile {
@@ -1024,7 +1222,9 @@ pub fn draw_circle(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileF
                     continue;
                 }
                 let w = to_world(*pt);
-                let Some(c) = ctx.transform.on_map(w) else { continue };
+                let Some(c) = ctx.transform.on_map(w) else {
+                    continue;
+                };
                 let c = if tr == [0.0; 2] { c } else { ctx.transform.world_to_screen([w[0] + tr[0], w[1] + tr[1]]) };
                 let q = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
                 let pos = q.map(|e| [c[0] + e[0] * size, c[1] + e[1] * size]);
@@ -1072,17 +1272,17 @@ fn edge_triangles(
     layer: &Layer,
     tf: &TileFeatures,
     warp: &crate::reproject::Warp,
-    polygon: &FillPolygon,
+    points: &[[f64; 2]],
+    ring_lens: &[usize],
 ) -> (Vec<[f64; 2]>, Vec<usize>) {
     let to_world = ctx.tile_to_world(&tf.tile);
     let tr = ctx.translate(layer, "fill", &tf.tile);
     let ws = ctx.transform.world_size;
     let mut start = 0;
-    let rings: Vec<Vec<[f64; 2]>> = polygon
-        .ring_lens
+    let rings: Vec<Vec<[f64; 2]>> = ring_lens
         .iter()
         .map(|&len| {
-            let ring = &polygon.points[start..start + len];
+            let ring = &points[start..start + len];
             start += len;
             ring.iter()
                 .map(|&p| {
@@ -1098,20 +1298,37 @@ fn edge_triangles(
     let rings = warp.project_screen(GeomType::Polygon, rings, segment);
     let (mut points, mut triangles) = (Vec::new(), Vec::new());
     let mut earcut = earcut::Earcut::new();
-    for polygon in classify_rings(&rings, usize::MAX) {
+    let mut holes = Vec::new();
+    let mut indices = Vec::new();
+    for polygon in classify_ring_indices(&rings, usize::MAX) {
         let base = points.len();
-        let mut holes = Vec::new();
-        for (i, ring) in polygon.iter().enumerate() {
+        holes.clear();
+        for (i, j) in polygon.into_iter().enumerate() {
             if i > 0 {
                 holes.push(points.len() - base);
             }
-            points.extend_from_slice(ring);
+            points.extend_from_slice(&rings[j]);
         }
-        let mut t = Vec::new();
-        earcut.earcut(points[base..].iter().copied(), &holes, &mut t);
-        triangles.extend(t.into_iter().map(|i| base + i));
+        indices.clear();
+        earcut.earcut_slice(&points[base..], &holes, &mut indices);
+        triangles.extend(indices.iter().map(|&i| base + i));
     }
     (points, triangles)
+}
+
+/// Subdivision can place distinct vertices a few ulps apart. At that scale projection
+/// roundoff can dominate the relative midpoint test, even on a smooth tile. Keep the
+/// original check when an edge is shorter than sqrt(epsilon) times the tile extent.
+fn bent_short_edge(points: &[[f64; 2]], indices: &[usize], project: impl Fn([f64; 2]) -> [f64; 2]) -> bool {
+    indices.as_chunks::<3>().0.iter().any(|&[a, b, c]| {
+        let check = |i: usize, j: usize| {
+            let (p, q) = (points[i], points[j]);
+            (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) < f64::EPSILON * EXTENT * EXTENT
+                && p != q
+                && bent(&project, p, q, project(p), project(q), 0.)
+        };
+        check(a, b) || check(b, c) || check(c, a)
+    })
 }
 
 /// Device pixels under which `bent` chords are not checked when drawing: they are most edges.
@@ -1159,12 +1376,16 @@ pub fn classify_rings(rings: &[Vec<[f64; 2]>], max_rings: usize) -> Vec<Vec<Vec<
 
 /// `classify_rings` as indices into `rings`.
 pub fn classify_ring_indices(rings: &[Vec<[f64; 2]>], max_rings: usize) -> Vec<Vec<usize>> {
+    classify_paths(rings.iter().map(Vec::as_slice), max_rings)
+}
+
+fn classify_paths<'a>(rings: impl ExactSizeIterator<Item = &'a [[f64; 2]]>, max_rings: usize) -> Vec<Vec<usize>> {
     if rings.len() <= 1 {
         return vec![(0..rings.len()).collect()];
     }
     let mut polygons: Vec<Vec<(f64, usize)>> = Vec::new();
     let mut ccw: Option<bool> = None;
-    for (i, ring) in rings.iter().enumerate() {
+    for (i, ring) in rings.enumerate() {
         let area = signed_area(ring);
         if area == 0.0 {
             continue;
@@ -1194,11 +1415,289 @@ mod tests {
     use crate::tile::TileId;
 
     #[test]
+    fn packed_paths_are_shared_only_after_filtering() {
+        use crate::mvt::Geometry;
+        use serde_json::json;
+        let style = crate::style::Style::parse(json!({"layers":[
+            {"id":"first","source":"s","type":"circle","filter":["==","class","road"]},
+            {"id":"second","source":"s","type":"circle","filter":["has","class"]}
+        ]}));
+        let transform = Transform::new([0., 0.], 0., 0., 32., 32., 1.);
+        let images = HashMap::default();
+        let ctx = Ctx::new(&transform, &images);
+        let features = ["road", "park"]
+            .into_iter()
+            .map(|class| {
+                let Value::Object(obj) = Value::from_json(&json!({"class":class})) else { unreachable!() };
+                mvt::Feature {
+                    id: None,
+                    ty: GeomType::Point,
+                    properties: ex::Properties::Object(obj),
+                    // Multipoints stay packed until a filter selects them.
+                    geometry: Geometry::from_paths(vec![vec![[2, 3]], vec![[4, 5]]]),
+                }
+            })
+            .collect();
+        let bytes = mvt::encode(&[mvt::Layer { name: "p".into(), extent: 4096, features }]);
+        let layers = mvt::decode(&bytes, |_| true).unwrap();
+        drop(bytes);
+        let layer = &layers[0];
+        let cached = |i: usize| {
+            let Geometry::Packed(packed) = &layer.features[i].geometry else { unreachable!() };
+            packed.cached().map(std::ptr::from_ref)
+        };
+        let tf = TileFeatures { tile: dummy_tile(), mask: &Mask::empty(), layer, buckets: None };
+        assert_eq!((cached(0), cached(1)), (None, None));
+        let selected = ctx.filtered_features(&style.layers[0], &tf, None, false);
+        let mut paths = BucketPaths::default();
+        paths.load(&ctx, &tf, &selected[0]);
+        assert_eq!(paths.points, [[4., 6.], [8., 10.]]);
+        assert_eq!(paths.offsets, [0, 1, 2]);
+        assert_eq!((cached(0), cached(1)), (None, None));
+        let first = ctx.bucket_features(&style.layers[0], &tf, None);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].geometry[0][0], [4., 6.]);
+        let original = cached(0).unwrap();
+        paths.load(&ctx, &tf, &selected[0]);
+        assert!(paths.iter().eq(first[0].geometry.iter().map(Vec::as_slice)));
+        assert!(cached(1).is_none());
+        assert_eq!(ctx.bucket_features(&style.layers[1], &tf, None).len(), 2);
+        assert_eq!(cached(0), Some(original));
+        assert!(cached(1).is_some());
+    }
+
+    #[test]
+    fn projected_fill_grid_checks_boundaries_between_samples() {
+        use crate::projection::test_crs::{WGS84, projected};
+        use crate::reproject::{ProjectedView, Warp};
+
+        let tile = |z, x, y| RenderTile { canonical: TileId { z, x, y }, overscaled_z: z, wrap: 0 };
+        // The antipode (51 E, 34 N) falls between grid lines and midpoint samples in 5/20/12.
+        let aeqd = projected(
+            "Azimuthal Equidistant",
+            WGS84,
+            &[("Longitude of natural origin", -129.), ("Latitude of natural origin", -34.)],
+        );
+        // The eastern horizon crosses the interior of 5/23/16 near 81 E.
+        let geos = projected("Geostationary Satellite (Sweep Y)", WGS84, &[("Satellite Height", 35785863.)]);
+        let robin = projected("Robinson", WGS84, &[]);
+        for (crs, extent, boundary, interior) in [
+            (aeqd, 20_020_000., tile(5, 20, 12), tile(5, 4, 19)),
+            (geos, 5_600_000., tile(5, 23, 16), tile(5, 16, 16)),
+            // Robinson's 45° joins lie at y=5893.735 and its southern reflection.
+            (robin.clone(), 17_100_000., tile(14, 14552, 5893), tile(14, 14552, 5892)),
+            // The tile just north of the southern join includes it only in its buffer.
+            (robin, 17_100_000., tile(13, 7276, 5244), tile(13, 7276, 5243)),
+        ] {
+            let view = ProjectedView::fit(&crs, [-extent, -extent, extent, extent], 256, 1., 0);
+            let (warp, _) = Warp::new(&view).unwrap();
+            assert!(Ctx::grid_is_smooth(&warp, &interior), "{interior:?}");
+            assert!(!Ctx::grid_is_smooth(&warp, &boundary), "{boundary:?}");
+        }
+    }
+
+    #[test]
+    fn projected_fill_checks_nearly_coincident_subdivision_vertices() {
+        let points = [[1., 2.], [4., 8.], [1., 2.0_f64.next_up()], [4., 2.]];
+        let project = |p: [f64; 2]| [p[0], p[1] - 2.];
+        assert!(!bent_short_edge(&points, &[0, 1, 3], |_| panic!("unexpected projection")));
+        assert!(!bent_short_edge(&points, &[0, 3, 0], project));
+        // Only the closing edge of the second triangle is nearly collapsed.
+        assert!(bent_short_edge(&points, &[0, 1, 3, 0, 3, 2], project));
+    }
+
+    #[test]
+    fn subdivision_keeps_indices_relative_to_each_polygon() {
+        let polygon = [[0., 0.], [4., 0.], [0., 4.]];
+        let mut single = polygon.to_vec();
+        let expected = subdivide(&mut single, 0, &[0, 1, 2], 2.);
+        assert!(single.len() > polygon.len());
+
+        let prefix = [[11., 10.], [10., 10.], [11., 11.]];
+        let mut shared = prefix.to_vec();
+        shared.extend_from_slice(&polygon);
+        let actual = subdivide(&mut shared, prefix.len(), &[0, 1, 2], 2.);
+        assert_eq!(actual, expected);
+        assert_eq!(&shared[..prefix.len()], &prefix);
+        assert_eq!(&shared[prefix.len()..], &single);
+    }
+
+    #[test]
+    fn projected_paths_append_without_joining_at_the_map_edge() {
+        let project = |p: [f64; 2]| if p[0] > 1.0 { [f64::NAN; 2] } else { p };
+        let mut out = vec![[-5.0, 0.0]];
+        densify_into(&mut out, std::iter::empty(), 2.0, 0.1, project);
+        densify_into(&mut out, [[0.0, 0.0], [2.0, 0.0]].into_iter(), 2.0, 0.1, project);
+        assert_eq!(out, [[-5.0, 0.0], [0.0, 0.0], [1.0, 0.0], [2.0, 0.0]]);
+    }
+
+    #[test]
+    fn batch_matches_keep_fallbacks_in_source_order_across_words() {
+        use serde_json::json;
+        use std::sync::Arc;
+        let style = crate::style::Style::parse(json!({"layers":[
+            {"id":"wide","source":"s","type":"circle","filter":[">",["number",["get","lanes"]],1]},
+            {"id":"any","source":"s","type":"circle","filter":["has","lanes"]}
+        ]}));
+        let selection = style.layers[0].filter_batch.as_ref().unwrap().group.visible(0.);
+        let mut scan = selection.matcher.scan(&ex::Environment::at_zoom(0.));
+        let inputs = (0..67)
+            .map(|i| {
+                // A resolved image cannot be encoded in the batch input frame.
+                let lanes = match i {
+                    0 | 32 | 63 => {
+                        Value::ResolvedImage(Arc::new(ex::value::ResolvedImage { name: "x".into(), available: true }))
+                    }
+                    31 | 33 | 64 | 66 => Value::Number(2.),
+                    _ => Value::Number(1.),
+                };
+                let o = Arc::new([("lanes".into(), lanes)].into_iter().collect());
+                ex::Properties::Object(o)
+            })
+            .collect::<Vec<_>>();
+        for len in [0, 1, 31, 32, 33, 64, 67] {
+            let matches = scan.evaluate_many(&inputs[..len], |p| (p, ex::GeometryType::Point));
+            assert_eq!(matches.features(0), [31, 33, 64, 66].into_iter().filter(|&i| i < len).collect::<Vec<_>>());
+            assert_eq!(matches.features(1), (0..len).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn shared_classes_keep_each_features_sort_key_geometry_and_id() {
+        use serde_json::json;
+        let style = crate::style::Style::parse(json!({"layers":[
+            {"id":"roads","source":"s","type":"circle","layout":{"circle-sort-key":["get","order"]},
+             "filter":["all",["==",["get","class"],"road"],[">",["number",["get","lanes"]],1]]},
+            {"id":"selected","source":"s","type":"circle","filter":["has","class"]},
+            {"id":"one","source":"s","type":"circle","filter":["==",["id"],1]}
+        ]}));
+        let transform = Transform::new([0., 0.], 0., 0., 32., 32., 1.);
+        let images = HashMap::default();
+        let ctx = Ctx::new(&transform, &images);
+        let layer = mvt::Layer {
+            name: "points".into(),
+            extent: 4096,
+            features: [json!(2), json!(2), json!(1), json!("bad"), json!("bad")]
+                .into_iter()
+                .enumerate()
+                .map(|(i, lanes)| {
+                    let Value::Object(o) = Value::from_json(&json!({"class":"road", "lanes":lanes,"order":10-i}))
+                    else {
+                        unreachable!()
+                    };
+                    mvt::Feature {
+                        id: Some(mvt::FeatureId::Number(i as f64)),
+                        ty: GeomType::Point,
+                        properties: ex::Properties::Object(o),
+                        geometry: crate::mvt::Geometry::from_paths(vec![vec![[i as i32, 0]]]),
+                    }
+                })
+                .collect(),
+        };
+        let tf = TileFeatures { tile: dummy_tile(), mask: &Mask::empty(), layer: &layer, buckets: None };
+        let first = ctx.bucket_features(&style.layers[0], &tf, Some("circle-sort-key"));
+        assert_eq!(first.iter().map(|f| f.index).collect::<Vec<_>>(), [1, 0]);
+        assert_eq!(first[0].geometry[0][0], [2., 0.]);
+        // A failed number guard in the first filter must not suppress the second filter.
+        assert_eq!(ctx.bucket_features(&style.layers[1], &tf, None).len(), 5);
+        let by_id = ctx.bucket_features(&style.layers[2], &tf, None);
+        assert_eq!(by_id.len(), 1);
+        assert_eq!(by_id[0].index, 1);
+        assert_eq!(ctx.filter_matches.borrow().len(), 1);
+    }
+
+    #[test]
+    fn shared_filters_match_individual_evaluation() {
+        use ex::{Properties, TagTable};
+        use serde_json::json;
+
+        let filters = json!([
+            ["==", ["get", "kind"], 0],
+            ["==", "kind", "0"],
+            ["==", true, ["get", "kind"]],
+            ["==", "kind", null],
+            ["all", ["==", ["get", "kind"], 0], ["has", "rank"]],
+            ["any", ["==", "kind", "0"], ["has", "rank"]],
+            ["==", ["get", "kind"], "A", ["collator", {"case-sensitive": false}]],
+            ["==", ["get", "kind", ["get", "nested"]], 0]
+        ]);
+        let layers: Vec<_> = filters
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                json!({
+                    "id": i.to_string(), "type": "circle", "source": "points", "filter": f,
+                    "layout": {"circle-sort-key": ["get", "rank"]}
+                })
+            })
+            .collect();
+        let mut style = crate::style::Style::parse(json!({"version": 8, "layers": layers}));
+        let transform = Transform::new([0.0, 0.0], 0.0, 0.0, 32.0, 32.0, 1.0);
+        let images = HashMap::default();
+        let ctx = Ctx::new(&transform, &images);
+        let mut properties: Vec<_> = [
+            json!({"kind": -0.0, "rank": 2}),
+            json!({"kind": 0, "rank": 1}),
+            json!({"kind": "0"}),
+            json!({"kind": true}),
+            json!({"kind": null}),
+            json!({"nested": {"kind": 0}}),
+            json!({"kind": "a"}),
+        ]
+        .iter()
+        .map(|j| {
+            let Value::Object(o) = Value::from_json(j) else { unreachable!() };
+            Properties::Object(o)
+        })
+        .collect();
+        // Duplicate MVT keys use the last valid tag, even if followed by a bad value index.
+        properties.push(Properties::tags(
+            std::sync::Arc::new(TagTable::new(
+                vec!["kind".into()],
+                vec![Value::Bool(true), Value::Number(0.)],
+                vec![0, 0, 0, 1, 0, 2],
+            )),
+            0..6,
+        ));
+        properties.push(Properties::Object(std::sync::Arc::new(
+            [("kind".into(), Value::Number(f64::NAN))].into_iter().collect(),
+        )));
+        let points = mvt::Layer {
+            name: "p".into(),
+            extent: 4096,
+            features: properties
+                .into_iter()
+                .map(|properties| mvt::Feature {
+                    id: None,
+                    properties,
+                    ty: GeomType::Point,
+                    geometry: crate::mvt::Geometry::from_paths(vec![vec![[1, 2]]]),
+                })
+                .collect(),
+        };
+        let tf = TileFeatures { tile: dummy_tile(), mask: &Mask::empty(), layer: &points, buckets: None };
+        for (i, layer) in style.layers.iter_mut().enumerate() {
+            assert!(layer.filter().is_some(), "filter {i}");
+            let indices = |layer: &Layer| {
+                ctx.bucket_features(layer, &tf, Some("circle-sort-key")).iter().map(|f| f.index).collect::<Vec<_>>()
+            };
+            let matched = indices(layer);
+            layer.filter_batch = None;
+            assert_eq!(matched, indices(layer), "filter {i}");
+            if i == 4 {
+                assert_eq!(matched, [1, 0]);
+            }
+        }
+        assert_eq!(ctx.filter_matches.borrow().len(), 1);
+    }
+
+    #[test]
     fn masks_share_coverage_without_reusing_parent_only_or_wrapped_masks() {
         let transform = Transform::new([0.0, 0.0], 0.0, 0.0, 32.0, 32.0, 1.0);
-        let state = Rc::new(Object::default());
         let images = HashMap::default();
-        let ctx = Ctx::new(&transform, &state, &images);
+        let ctx = Ctx::new(&transform, &images);
         let parent = RenderTile { overscaled_z: 0, wrap: 0, canonical: TileId { z: 0, x: 0, y: 0 } };
         let child = RenderTile { overscaled_z: 1, wrap: 0, canonical: TileId { z: 1, x: 1, y: 1 } };
         let parent_only = ctx.masks(&[parent], 32, 32);
@@ -1228,14 +1727,47 @@ mod tests {
 
     #[test]
     fn new_render_context_reprojects_the_same_tile_set() {
-        let state = Rc::new(Object::default());
         let images = HashMap::default();
         let tile = RenderTile { overscaled_z: 1, wrap: 0, canonical: TileId { z: 1, x: 1, y: 1 } };
         let first = Transform::new([0.0, 0.0], 0.0, 0.0, 32.0, 32.0, 1.0);
         let second = Transform::new([30.0, 0.0], 0.0, 0.0, 32.0, 32.0, 1.0);
-        let a = Ctx::new(&first, &state, &images).masks(&[tile], 32, 32);
-        let b = Ctx::new(&second, &state, &images).masks(&[tile], 32, 32);
+        let a = Ctx::new(&first, &images).masks(&[tile], 32, 32);
+        let b = Ctx::new(&second, &images).masks(&[tile], 32, 32);
         assert!(!a[0].get(8, 24));
         assert!(b[0].get(8, 24));
+    }
+
+    #[test]
+    fn shared_fill_paint_tracks_zoom_and_matches_per_feature_evaluation() {
+        use crate::{Renderer, View};
+        // The polygon crosses tile boundaries. Its hole and the second polygon both
+        // exercise the separate outline pass after reusing the vertex scratch space.
+        let mut style = serde_json::json!({
+            "version": 8,
+            "sources": {"g": {"type": "geojson", "data": {"type": "Feature", "properties": {"alpha": 0.3},
+                "geometry": {"type": "MultiPolygon", "coordinates": [
+                    [[[-10,-8],[4,-8],[4,8],[-10,8],[-10,-8]], [[-6,-3],[-6,3],[-2,3],[-2,-3],[-6,-3]]],
+                    [[[6,-5],[10,1],[6,5],[6,-5]]]
+                ]}}}},
+            "layers": [{"id": "f", "source": "g", "type": "fill",
+                "paint": {"fill-color": "#0088ff", "fill-outline-color": "#f36307",
+                    "fill-opacity": ["interpolate", ["linear"], ["zoom"], 2, 0.3, 3, 0.8]}}]
+        });
+        let view = |zoom| View { center: [0.0, 0.0], zoom, bearing: 17.0, tiled: false, ..View::tile(0, 0, 0, 256) };
+        let mut shared = Renderer::new(&style.to_string(), view(2.0)).unwrap();
+        assert!(shared.style.layers[0].paint("fill-opacity").is_feature_constant());
+        style["layers"][0]["paint"]["fill-opacity"][4] = serde_json::json!(["number", ["get", "alpha"]]);
+        let dynamic = style.to_string();
+        let mut previous = None;
+        for zoom in [2.0, 2.75, 2.25, 2.0] {
+            let mut reference = Renderer::new(&dynamic, view(zoom)).unwrap();
+            assert!(!reference.style.layers[0].paint("fill-opacity").is_feature_constant());
+            shared.set_view(view(zoom));
+            let rgba = shared.render().unwrap();
+            assert!(rgba.iter().any(|&v| v != 0));
+            assert!(rgba == reference.render().unwrap(), "zoom {zoom}");
+            assert!(previous.as_ref() != Some(&rgba));
+            previous = Some(rgba);
+        }
     }
 }

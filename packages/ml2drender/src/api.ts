@@ -229,6 +229,9 @@ export interface RenderedImage {
 
 export type { StyleSpecification };
 
+/** Tile retention when the last overlapping render finishes; see `InitOptions.cache.tiles`. */
+export type TileRetention = 'lru' | 'parent' | 'none';
+
 /** Options of `MapRenderer.init`. */
 export interface InitOptions {
   /** Load complete resource bytes, or null for a missing resource (HTTP 404). Other failures must reject. */
@@ -236,7 +239,10 @@ export interface InitOptions {
   /**
    * Decoded resources (tiles and their layer geometry, sprites, glyphs) are kept inside the
    * renderer and reused by later renders; the first render ttlMs or more after they started
-   * being kept drops them. 0 disables reuse, Infinity never expires. Default: 5 minutes.
+   * being kept drops them. With 0, overlapping renders share resources in bounded batches
+   * (`@ml2drender/wasm`; `@ml2drender/node` renders one at a time, each with its own).
+   * The last render in each batch releases them.
+   * Infinity never expires. Default: 5 minutes.
    * With 0, a render also drops each layer bucket once drawn, which lowers its peak memory
    * (e.g. on Cloudflare Workers, whose 128 MB includes WASM memory, which never shrinks).
    * Fetched bytes are not cached: rely on the HTTP cache, or cache in `loadResource`.
@@ -244,6 +250,20 @@ export interface InitOptions {
   cache?: {
     /** Milliseconds; 0 or `Infinity` included. Default: 300 000 (5 minutes). */
     ttlMs?: number;
+    /**
+     * `@ml2drender/wasm` only. Reuse compiled styles across resource expiration. Default is false.
+     * With zero TTL, renderers of the same WASM module share the last four
+     * style JSON snapshots and their compiled data, including inline GeoJSON.
+     * Downloaded resources still follow ttlMs.
+     */
+    reuseStyle?: boolean;
+    /**
+     * Tile retention when the last overlapping render finishes. Default: 'lru'.
+     * 'parent' keeps at most one overzoom vector parent per source. 'none' drops all tiles.
+     * Both release layer buckets and reuse the style, TileJSON, sprites and glyphs until
+     * the TTL expires. With ttlMs: 0 fetched resources are discarded, regardless of this setting.
+     */
+    tiles?: TileRetention;
   };
 }
 
@@ -291,6 +311,15 @@ export interface Backend {
 }
 
 const DEFAULT_TTL_MS = 5 * 60 * 1000;
+
+/** `options.cache.tiles`, checked, or its default. */
+export function cacheTiles(options: InitOptions): TileRetention {
+  const tiles = options.cache?.tiles ?? 'lru';
+  if (tiles !== 'lru' && tiles !== 'parent' && tiles !== 'none') {
+    throw new TypeError("cache.tiles must be 'lru', 'parent' or 'none'");
+  }
+  return tiles;
+}
 
 /** `options.cache.ttlMs`, checked, or its default. */
 export function cacheTtl(options: InitOptions): number {

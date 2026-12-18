@@ -1,130 +1,131 @@
-//! Layer filters (style-spec `feature_filter/index.ts`): legacy syntax is converted to the
-//! internal `filter-*` operators, then compiled like a boolean data-driven property.
+//! One matcher per visible selection of a source layer.
+use super::Layer;
+use crate::expression::{self as ex, plan::Matcher};
+use crate::hash::HashMap;
+use std::{cell::RefCell, rc::Rc};
 
-use crate::expression::{self as ex, Expression};
-use serde_json::{Value as J, json};
-
-#[derive(PartialEq)]
-enum Class {
-    Expression,
-    Legacy,
-    Neutral,
+pub struct BatchSlot {
+    pub id: usize,
+    pub slot: usize,
+    pub group: Rc<Group>,
 }
 
-fn classify(f: &J) -> Class {
-    if f.is_boolean() {
-        return Class::Neutral;
-    }
-    let Some(a) = f.as_array().filter(|a| !a.is_empty()) else { return Class::Legacy };
-    let arr = |i: usize| a.get(i).is_some_and(J::is_array);
-    match a[0].as_str() {
-        Some("has") => {
-            if a.len() < 2 || a[1] == "$id" || a[1] == "$type" {
-                Class::Legacy
-            } else if a.len() == 2 {
-                Class::Neutral
-            } else {
-                Class::Expression
-            }
-        }
-        Some("in") => {
-            if a.len() >= 3 && (!a[1].is_string() || arr(2)) {
-                Class::Expression
-            } else {
-                Class::Legacy
-            }
-        }
-        Some("!in" | "!has" | "none") => Class::Legacy,
-        Some("==" | "!=" | ">" | ">=" | "<" | "<=") => {
-            if a.len() != 3 || arr(1) || arr(2) {
-                Class::Expression
-            } else {
-                Class::Legacy
-            }
-        }
-        Some("any" | "all") => {
-            let mut saw_legacy = false;
-            for c in &a[1..] {
-                match classify(c) {
-                    Class::Expression => return Class::Expression,
-                    Class::Legacy => saw_legacy = true,
-                    Class::Neutral => {}
-                }
-            }
-            if saw_legacy { Class::Legacy } else { Class::Neutral }
-        }
-        _ => Class::Expression,
+pub struct Group {
+    layers: Vec<Rc<ex::style::Layer>>,
+    // Keep the plan warm across tiles and frames with the same visible layers.
+    current: RefCell<Option<Rc<Selection>>>,
+}
+
+pub struct Selection {
+    slots: Vec<usize>,
+    pub matcher: Matcher,
+}
+
+impl Selection {
+    pub fn position(&self, slot: usize) -> Option<usize> {
+        self.slots.binary_search(&slot).ok()
     }
 }
 
-fn js_cmp(a: &J, b: &J) -> std::cmp::Ordering {
-    match (a, b) {
-        (J::Number(x), J::Number(y)) => x.as_f64().partial_cmp(&y.as_f64()).unwrap_or(std::cmp::Ordering::Equal),
-        (J::String(x), J::String(y)) => x.cmp(y),
-        _ => std::cmp::Ordering::Equal,
+impl Group {
+    pub fn visible(&self, zoom: f64) -> Rc<Selection> {
+        let ctx = ex::EvalContext::at_zoom(zoom);
+        let slots: Vec<_> =
+            self.layers.iter().enumerate().filter_map(|(i, layer)| (!layer.is_hidden(&ctx)).then_some(i)).collect();
+        let mut current = self.current.borrow_mut();
+        if let Some(selection) = current.as_ref()
+            && selection.slots == slots
+        {
+            return Rc::clone(selection);
+        }
+        let matcher = Matcher::new(slots.iter().map(|&i| self.layers[i].as_ref()))
+            .expect("grouped filters only read properties, geometry type and zoom");
+        let selection = Rc::new(Selection { slots, matcher });
+        *current = Some(Rc::clone(&selection));
+        selection
     }
 }
 
-fn convert(f: &J) -> J {
-    let Some(a) = f.as_array() else { return json!(true) };
-    let Some(op) = a.first().and_then(J::as_str) else { return json!(true) };
-    if a.len() <= 1 {
-        return json!(op != "any");
+pub(super) fn group_compiled(layers: &mut [Layer]) {
+    use ex::analysis::Dependencies as D;
+    let mut groups = HashMap::default();
+    for (i, layer) in layers.iter().enumerate() {
+        // Filters reading IDs, coordinates or other inputs need the full feature path.
+        let supported = D::FEATURE_PROPERTIES | D::GEOMETRY_TYPE | D::ZOOM;
+        if layer.filter().is_some_and(|f| supported.contains(f.dependencies())) {
+            groups
+                .entry((layer.source().map(str::to_owned), layer.source_layer().map(str::to_owned)))
+                .or_insert_with(Vec::new)
+                .push(i);
+        }
     }
-    let cmp = |op: &str| -> J {
-        match a[1].as_str() {
-            Some("$type") => json!([format!("filter-type-{op}"), a[2]]),
-            Some("$id") => json!([format!("filter-id-{op}"), a[2]]),
-            _ => json!([format!("filter-{op}"), a[1], a.get(2).cloned().unwrap_or(J::Null)]),
+    for ids in groups.values() {
+        let mut slots = HashMap::default();
+        let mut specs = Vec::new();
+        let positions: Vec<_> = ids
+            .iter()
+            .map(|&i| {
+                let layer = &layers[i];
+                *slots.entry(layer.layout_zoom_group_index()).or_insert_with(|| {
+                    specs.push(Rc::clone(&layer.spec));
+                    specs.len() - 1
+                })
+            })
+            .collect();
+        let group = Rc::new(Group { layers: specs, current: RefCell::default() });
+        for (&i, slot) in ids.iter().zip(positions) {
+            layers[i].filter_batch = Some(BatchSlot { id: ids[0], slot, group: Rc::clone(&group) });
         }
-    };
-    let in_op = || -> J {
-        let values: Vec<J> = a[2..].to_vec();
-        if values.is_empty() {
-            return json!(false);
-        }
-        match a[1].as_str() {
-            Some("$type") => json!(["filter-type-in", ["literal", values]]),
-            Some("$id") => json!(["filter-id-in", ["literal", values]]),
-            _ => {
-                let same_type = values.iter().all(|v| std::mem::discriminant(v) == std::mem::discriminant(&values[0]));
-                if values.len() > 200 && same_type {
-                    let mut sorted = values;
-                    sorted.sort_by(js_cmp);
-                    json!(["filter-in-large", a[1], ["literal", sorted]])
-                } else {
-                    json!(["filter-in-small", a[1], ["literal", values]])
-                }
-            }
-        }
-    };
-    let has_op = || -> J {
-        match a[1].as_str() {
-            Some("$type") => json!(true),
-            Some("$id") => json!(["filter-has-id"]),
-            _ => json!(["filter-has", a[1]]),
-        }
-    };
-    let not = |v: J| json!(["!", v]);
-    match op {
-        "==" => cmp("=="),
-        "!=" => not(cmp("==")),
-        "<" | ">" | "<=" | ">=" => cmp(op),
-        "any" => J::Array(std::iter::once(json!("any")).chain(a[1..].iter().map(convert)).collect()),
-        "all" => J::Array(std::iter::once(json!("all")).chain(a[1..].iter().map(convert)).collect()),
-        "none" => J::Array(std::iter::once(json!("all")).chain(a[1..].iter().map(|c| not(convert(c)))).collect()),
-        "in" => in_op(),
-        "!in" => not(in_op()),
-        "has" => has_op(),
-        "!has" => not(has_op()),
-        _ => json!(true),
     }
 }
 
-pub fn compile(filter: &J, global_state: &J) -> Option<Expression> {
-    if filter.is_null() {
-        return None;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::style::Style;
+    use ex::{Environment, GeometryType, Properties, TagTable, Value};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    #[test]
+    fn wide_filters_distinguish_the_last_property_and_geometry() {
+        for count in [13, 16, 17] {
+            let mut filter = vec![json!("all"), json!(["==", ["geometry-type"], "Point"])];
+            filter.extend((0..count).map(|i| json!(["has", format!("k{i:02}")])));
+            let style =
+                Style::parse(json!({"layers":[{"type":"circle", "id":"points", "source":"s", "filter":filter}]}));
+            let selection = style.layers[0].filter_batch.as_ref().unwrap().group.visible(0.);
+            let props =
+                |n| Properties::Object(Arc::new((0..n).map(|i| (format!("k{i:02}").into(), Value::Null)).collect()));
+            let rows = [
+                (props(count), GeometryType::Point),
+                (props(count - 1), GeometryType::Point),
+                (props(count), GeometryType::LineString),
+                (props(count), GeometryType::Point),
+            ];
+            let hits = selection.matcher.scan(&Environment::default()).evaluate_many(&rows, |(p, t)| (p, *t));
+            assert_eq!(hits.features(0), [0, 3]);
+        }
     }
-    let expr = if classify(filter) == Class::Legacy { convert(filter) } else { filter.clone() };
-    ex::create_filter_expression(&expr, Some(global_state)).ok()
+
+    #[test]
+    fn repeated_tag_ids_use_the_last_valid_value_in_each_dictionary() {
+        let style = Style::parse(json!({"layers":[
+            {"type":"circle","id":"roads","source":"s","filter":["==","class","road"]},
+            {"type":"circle","id":"marked","source":"s","filter":["all",["==","class","road"],["has","flag"]]}
+        ]}));
+        let selection = style.layers[0].filter_batch.as_ref().unwrap().group.visible(0.);
+        let table = Arc::new(TagTable::new(
+            vec!["class".into(), "flag".into(), "class".into()],
+            vec![Value::from("street"), Value::from("road"), Value::Null],
+            vec![0, 0, 2, 1, 0, 99, 99, 0, 0, 1, 1, 2],
+        ));
+        let other =
+            Arc::new(TagTable::new(vec!["class".into()], vec![Value::from("road"), Value::from("street")], vec![0, 1]));
+        let rows =
+            [Properties::tags(table.clone(), 0..8), Properties::tags(table, 8..12), Properties::tags(other, 0..2)];
+        let hits = selection.matcher.scan(&Environment::default()).evaluate_many(&rows, |p| (p, GeometryType::Point));
+        assert_eq!(hits.features(0), [0, 1]);
+        assert_eq!(hits.features(1), [1]);
+    }
 }

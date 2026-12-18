@@ -10,12 +10,13 @@
 import { createRequire } from 'node:module';
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
-  type Backend, BaseMapRenderer, type CoreBox, type CoreView, cacheTtl, fetchResource, type InitOptions, styleJson,
+  type Backend, BaseMapRenderer, type CoreBox, type CoreView, cacheTiles, cacheTtl, fetchResource, type InitOptions, styleJson,
+  type TileRetention,
 } from '../../ml2drender/src/api.ts';
 
 export type {
   Crs, InitOptions, LngLatBox, OgcTileMatrixSet, ProjectedBox, ProjectedRenderer, QuadTileMatrixSet, RenderedImage,
-  SourceTile, StyleSpecification, Tile, TileMatrix, TileMatrixSet, View,
+  SourceTile, StyleSpecification, Tile, TileMatrix, TileMatrixSet, TileRetention, View,
 } from '../../ml2drender/src/api.ts';
 
 /** The addon's sans-IO renderer. Calls on one renderer must not overlap. */
@@ -26,6 +27,8 @@ interface NativeRenderer {
   /** The source `exportTile` returns; null for none. */
   setExportSource(source: string | null): void;
   setKeepBuckets(keep: boolean): void;
+  /** Drop tiles (all, or all but one overzoom vector parent per source) and layer buckets. */
+  trimTiles(keepParent: boolean): void;
   /** URLs still needed: sources, then tiles, then glyph ranges, each stage found from the last. */
   needs(): Promise<string[]>;
   /** `null` is a missing resource. The bytes are read in place until this resolves. */
@@ -70,14 +73,16 @@ class NativeBackend implements Backend {
   readonly #style: string;
   readonly #loadResource: NonNullable<InitOptions['loadResource']>;
   readonly #ttlMs: number;
+  readonly #tiles: TileRetention;
   /** The reused core (none with a TTL of 0). */
   #core: { native: NativeRenderer; createdAt: number } | undefined;
   #queue: Promise<unknown> = Promise.resolve();
 
-  constructor(style: string, loadResource: NonNullable<InitOptions['loadResource']>, ttlMs: number) {
+  constructor(style: string, loadResource: NonNullable<InitOptions['loadResource']>, ttlMs: number, tiles: TileRetention) {
     this.#style = style;
     this.#loadResource = loadResource;
     this.#ttlMs = ttlMs;
+    this.#tiles = tiles;
   }
 
   render(view: CoreView | CoreBox): Promise<Uint8Array<ArrayBuffer>> {
@@ -139,7 +144,10 @@ class NativeBackend implements Backend {
         // Only fetching overlaps: calls on the native renderer are awaited one at a time.
         for (let i = 0; i < urls.length; i++) await native.provide(urls[i], resources[i]);
       }
-      return await finish(native);
+      const result = await finish(native);
+      // Renders take turns, so each is the last one in progress.
+      if (this.#core?.native === native && this.#tiles !== 'lru') native.trimTiles(this.#tiles === 'parent');
+      return result;
     } catch (error) {
       // A core whose call failed may be inconsistent (e.g. after a panic): the next render gets a new one.
       if (this.#core?.native === native) this.#core = undefined;
@@ -177,7 +185,7 @@ export class MapRenderer extends BaseMapRenderer {
   /** Snapshot a style object and load the renderer. Resource URLs are passed to `loadResource` as written. */
   static async init(style: StyleSpecification, options: InitOptions = {}): Promise<MapRenderer> {
     const ttlMs = cacheTtl(options);
-    const backend = new NativeBackend(styleJson(style), options.loadResource ?? fetchResource, ttlMs);
+    const backend = new NativeBackend(styleJson(style), options.loadResource ?? fetchResource, ttlMs, cacheTiles(options));
     return new MapRenderer(backend, structuredClone(style));
   }
 }

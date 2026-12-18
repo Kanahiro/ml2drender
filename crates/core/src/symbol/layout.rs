@@ -8,8 +8,8 @@ use super::arabic;
 use super::glyphs::{BORDER, Glyphs};
 use super::shaping::{self, IMAGE_PADDING, ONE_EM, PositionedIcon, SHAPING_DEFAULT_OFFSET, Shaping, Tex, WritingMode};
 use super::unicode;
-use crate::expression::value::{Formatted, js_round};
 use crate::expression::{Kind, Value};
+use crate::expression::{js::round as js_round, value::Formatted};
 use crate::hash::HashMap;
 use crate::mvt::GeomType;
 use crate::render::{BucketFeature, Ctx, EXTENT, TileFeatures, num, num2};
@@ -38,9 +38,9 @@ pub enum SizeData {
 }
 
 impl SizeData {
-    fn new(p: &PropValue, tile_zoom: f64, gs: &std::rc::Rc<crate::expression::Object>) -> SizeData {
-        let (kind, stops, interp) = p.curve();
-        let eval = |z: f64| num(&p.eval(z, None, None, gs));
+    fn new(p: &PropValue, tile_zoom: f64) -> SizeData {
+        let crate::expression::analysis::ZoomCurve { kind, stops, interpolation: interp, .. } = p.curve();
+        let eval = |z: f64| num(&p.evaluate(&crate::expression::EvalContext::at_zoom(z)));
         match kind {
             Kind::Constant => SizeData::Constant(eval(tile_zoom + 1.0)),
             Kind::Source => SizeData::Source,
@@ -61,10 +61,15 @@ impl SizeData {
                     interp,
                 }
             }
+            Kind::Camera if stops.is_empty() => SizeData::Constant(eval(tile_zoom + 1.0)),
             Kind::Camera => {
-                let sizes =
-                    stops.iter().map(|&z| eval(if z == f64::NEG_INFINITY { stops[1] - 1.0 } else { z })).collect();
-                SizeData::Camera { stops, sizes, layout_size: eval(tile_zoom + 1.0), interp }
+                let sizes = stops
+                    .iter()
+                    .map(|&z| {
+                        eval(if z == f64::NEG_INFINITY { stops.get(1).copied().unwrap_or(tile_zoom) - 1.0 } else { z })
+                    })
+                    .collect();
+                SizeData::Camera { stops: stops.into_owned(), sizes, layout_size: eval(tile_zoom + 1.0), interp }
             }
         }
     }
@@ -266,7 +271,7 @@ pub fn overlap_mode(layer: &Layer, ctx: &Ctx, tile: &RenderTile, raw: &serde_jso
             _ => {}
         }
     }
-    if ctx.layout(layer, &format!("{kind}-allow-overlap"), None, tile).truthy() { "always" } else { "never" }
+    if ctx.layout(layer, &format!("{kind}-allow-overlap"), None, tile).is_truthy() { "always" } else { "never" }
 }
 
 /// `resolveTokens`: `{name}` → the feature property (JS `String()`), or empty.
@@ -303,39 +308,76 @@ pub struct FeatureText {
     pub font_stack: String,
 }
 
-/// The text of a feature (`text-field` with tokens and `text-transform`), if the layer has text.
-pub fn feature_text(
-    layer: &Layer,
-    ctx: &Ctx,
-    tile: &RenderTile,
-    raw: &serde_json::Value,
-    f: &BucketFeature,
-) -> FeatureText {
-    let font = ctx.layout(layer, "text-font", Some(f), tile);
-    let font_stack = match &font {
+fn font_stack(font: &Value) -> String {
+    match font {
         Value::Array(a) => a.iter().map(|v| v.as_str().unwrap_or("").to_string()).collect::<Vec<_>>().join(","),
         _ => String::new(),
+    }
+}
+
+/// What `feature_text` and `feature_icon` take from a layer's style for one tile, resolved once
+/// instead of per feature. Values that features can change are left to the feature.
+struct LabelStyle {
+    has_text: bool,
+    /// The font stack, if the same for every feature.
+    font: Option<String>,
+    /// `text-transform`, if the same for every feature.
+    transform: Option<Value>,
+    /// Whether `text-field` / `icon-image` are resolved for `{token}`s.
+    text_tokens: bool,
+    icon_tokens: bool,
+}
+
+impl LabelStyle {
+    fn new(layer: &Layer, ctx: &Ctx, tile: &RenderTile, raw: &serde_json::Value) -> Self {
+        let font_prop = layer.layout("text-font");
+        let font = font_prop.is_feature_constant().then(|| ctx.layout(layer, "text-font", None, tile));
+        let field = layer.layout("text-field");
+        let has_text = !(field.is_constant()
+            && matches!(ctx.layout(layer, "text-field", None, tile), Value::Formatted(ref t) if t.is_empty()))
+            && !(font_prop.is_constant()
+                && font.as_ref().is_some_and(|font| matches!(font, Value::Array(a) if a.is_empty())));
+        let transform = layer
+            .layout("text-transform")
+            .is_feature_constant()
+            .then(|| ctx.layout(layer, "text-transform", None, tile));
+        LabelStyle {
+            has_text,
+            font: font.as_ref().map(font_stack),
+            transform,
+            text_tokens: resolves_tokens(&raw["layout"]["text-field"], field),
+            icon_tokens: resolves_tokens(&raw["layout"]["icon-image"], layer.layout("icon-image")),
+        }
+    }
+}
+
+/// The text of a feature (`text-field` with tokens and `text-transform`), if the layer has text.
+fn feature_text(layer: &Layer, ctx: &Ctx, tile: &RenderTile, style: &LabelStyle, f: &BucketFeature) -> FeatureText {
+    let font_stack = match &style.font {
+        Some(stack) => stack.clone(),
+        None => font_stack(&ctx.layout(layer, "text-font", Some(f), tile)),
     };
-    let field = layer.layout("text-field");
-    let has_text = !(field.is_constant()
-        && matches!(ctx.layout(layer, "text-field", None, tile), Value::Formatted(ref t) if t.is_empty()))
-        && !(layer.layout("text-font").is_constant()
-            && font_stack.is_empty()
-            && matches!(&font, Value::Array(a) if a.is_empty()));
-    if !has_text {
+    if !style.has_text {
         return FeatureText { text: None, font_stack };
     }
     let mut text = match ctx.layout(layer, "text-field", Some(f), tile) {
-        Value::Formatted(t) => (*t).clone(),
+        Value::Formatted(t) => std::sync::Arc::unwrap_or_clone(t),
         Value::Null => Formatted { sections: vec![] },
-        v => Formatted::from_string(v.to_js_string()),
+        v => Formatted::from(v.to_js_string()),
     };
-    if resolves_tokens(&raw["layout"]["text-field"], field) {
+    if style.text_tokens {
         for s in &mut text.sections {
             s.text = resolve_tokens(&f.feature.properties, &s.text);
         }
     }
-    let transform = ctx.layout(layer, "text-transform", Some(f), tile);
+    let feature_transform;
+    let transform = match &style.transform {
+        Some(transform) => transform,
+        None => {
+            feature_transform = ctx.layout(layer, "text-transform", Some(f), tile);
+            &feature_transform
+        }
+    };
     for s in &mut text.sections {
         match transform.as_str() {
             Some("uppercase") => s.text = s.text.to_uppercase(),
@@ -349,23 +391,32 @@ pub fn feature_text(
     FeatureText { text: Some(text), font_stack }
 }
 
-fn feature_icon(
-    layer: &Layer,
-    ctx: &Ctx,
-    tile: &RenderTile,
-    raw: &serde_json::Value,
-    f: &BucketFeature,
-) -> Option<String> {
-    let prop = layer.layout("icon-image");
+fn feature_icon(layer: &Layer, ctx: &Ctx, tile: &RenderTile, style: &LabelStyle, f: &BucketFeature) -> Option<String> {
     let name = match ctx.layout(layer, "icon-image", Some(f), tile) {
         Value::ResolvedImage(i) => i.name.clone(),
-        Value::String(s) if resolves_tokens(&raw["layout"]["icon-image"], prop) => {
-            resolve_tokens(&f.feature.properties, &s)
-        }
+        Value::String(s) if style.icon_tokens => resolve_tokens(&f.feature.properties, &s),
         Value::String(s) => s.to_string(),
         _ => return None,
     };
     (!name.is_empty()).then_some(name)
+}
+
+/// The first layout consumes the labels. Later resource queries only need the code points.
+#[derive(Default)]
+pub struct GlyphPlan {
+    pub dependencies: super::glyphs::Dependencies,
+    pub labels: HashMap<(usize, RenderTile), Vec<SymbolFeature>>,
+}
+
+/// Delay geometry, icon lookup and sorting until the bucket is built.
+fn prepare_labels(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, style: &LabelStyle) -> Vec<SymbolFeature> {
+    ctx.filtered_features(layer, tf, None, false)
+        .into_iter()
+        .map(|f| {
+            let FeatureText { text, font_stack } = feature_text(layer, ctx, &tf.tile, style, &f);
+            SymbolFeature { f, text, font_stack, icon: None, sort_key: None }
+        })
+        .collect()
 }
 
 /// Glyph ranges a tile's features need: `(font stack, range)`.
@@ -375,18 +426,21 @@ pub fn glyph_dependencies(
     tf: &TileFeatures,
     raw: &serde_json::Value,
     out: &mut crate::symbol::glyphs::Dependencies,
-) {
+) -> Option<Vec<SymbolFeature>> {
+    let style = LabelStyle::new(layer, ctx, &tf.tile, raw);
+    if !style.has_text || tf.layer.features.is_empty() {
+        return None;
+    }
     let res = Resolved::new(layer, ctx, &tf.tile);
-    let keep_upright = ctx.layout(layer, "text-keep-upright", None, &tf.tile).truthy();
+    let keep_upright = ctx.layout(layer, "text-keep-upright", None, &tf.tile).is_truthy();
     let allow_vertical = res.placement == "point"
         && matches!(ctx.layout(layer, "text-writing-mode", None, &tf.tile), Value::Array(a) if a.iter().any(|m| m.as_str() == Some("vertical")));
-    for f in ctx.filtered_features(layer, tf, None, false) {
-        let ft = feature_text(layer, ctx, &tf.tile, raw, &f);
-        let Some(text) = ft.text else { continue };
-        let unformatted: String = text.sections.iter().map(|s| s.text.as_str()).collect();
+    let labels = prepare_labels(layer, ctx, tf, &style);
+    for ft in &labels {
+        let Some(text) = &ft.text else { continue };
         // Vertical labels may swap punctuation for its vertical form.
         let vertical_forms = ((res.text_along_line() && keep_upright) || allow_vertical)
-            && unicode::allows_vertical_writing_mode(&unformatted);
+            && text.sections.iter().any(|s| unicode::allows_vertical_writing_mode(&s.text));
         for s in text.sections.iter().filter(|s| s.image.is_none()) {
             let stack = s.font_stack.as_ref().unwrap_or(&ft.font_stack);
             let cps = match out.get_mut(stack) {
@@ -401,6 +455,7 @@ pub fn glyph_dependencies(
             }
         }
     }
+    Some(labels)
 }
 
 struct Sizes<'a> {
@@ -424,21 +479,20 @@ impl Builder<'_> {
     }
 
     fn lay_at(&self, name: &str, zoom: f64, f: &BucketFeature, tile: &RenderTile) -> f64 {
-        num(&self.layer.layout(name).eval(zoom, Some(&f.feature), Some(Ctx::canonical(tile)), self.ctx.global_state))
+        num(&self.ctx.eval(self.layer.layout(name), Some(f), tile, zoom))
     }
 
-    pub fn build(&self, tf: &TileFeatures) -> SymbolBucket {
+    pub fn build(&self, tf: &TileFeatures, prepared: Option<Vec<SymbolFeature>>) -> SymbolBucket {
         let layer = self.layer;
         let tile = tf.tile;
         let zoom = tile.overscaled_z as f64;
         let overscaling = 2f64.powi(tile.overscaled_z as i32 - tile.canonical.z as i32);
         let tile_pixel_ratio = EXTENT / (512.0 * overscaling);
         let res = Resolved::new(layer, self.ctx, &tile);
-        let gs = self.ctx.global_state;
         let can_overlap = overlap_mode(layer, self.ctx, &tile, self.raw, "text") != "never"
             || overlap_mode(layer, self.ctx, &tile, self.raw, "icon") != "never"
-            || self.lay("text-ignore-placement", None, &tile).truthy()
-            || self.lay("icon-ignore-placement", None, &tile).truthy();
+            || self.lay("text-ignore-placement", None, &tile).is_truthy()
+            || self.lay("icon-ignore-placement", None, &tile).is_truthy();
         let by_y = res.z_order == "viewport-y" || (res.z_order == "auto" && !res.sort_by_key);
         let mut bucket = SymbolBucket {
             tile,
@@ -447,8 +501,8 @@ impl Builder<'_> {
             text: Vec::new(),
             icon: Vec::new(),
             line_vertices: Vec::new(),
-            text_size: SizeData::new(layer.layout("text-size"), zoom, gs),
-            icon_size: SizeData::new(layer.layout("icon-size"), zoom, gs),
+            text_size: SizeData::new(layer.layout("text-size"), zoom),
+            icon_size: SizeData::new(layer.layout("icon-size"), zoom),
             sdf_icons: false,
             icons_need_linear: false,
             has_cursive_text: false,
@@ -476,7 +530,7 @@ impl Builder<'_> {
             bucket.allow_vertical_placement = modes.contains(&WritingMode::Vertical);
             bucket.writing_modes = modes;
         }
-        self.populate(&mut bucket, tf, &res);
+        self.populate(&mut bucket, tf, &res, prepared);
         let sizes = Sizes { text: layer.layout("text-size"), icon: layer.layout("icon-size") };
         let mut compare_text: HashMap<String, Vec<P>> = HashMap::default();
         let mut sdf_icons: Option<bool> = None;
@@ -489,29 +543,40 @@ impl Builder<'_> {
         bucket
     }
 
-    fn populate(&self, bucket: &mut SymbolBucket, tf: &TileFeatures, res: &Resolved) {
+    fn populate(
+        &self,
+        bucket: &mut SymbolBucket,
+        tf: &TileFeatures,
+        res: &Resolved,
+        prepared: Option<Vec<SymbolFeature>>,
+    ) {
         let tile = tf.tile;
         let has_icon = !self.layer.layout("icon-image").is_constant()
             || self.lay("icon-image", None, &tile).as_str().is_some_and(|s| !s.is_empty())
             || matches!(self.lay("icon-image", None, &tile), Value::ResolvedImage(_));
         let point = res.placement == "point";
         let sort_prop = res.sort_by_key.then_some("symbol-sort-key");
-        let mut features = Vec::new();
-        for f in self.ctx.bucket_features(self.layer, tf, None) {
+        let style = LabelStyle::new(self.layer, self.ctx, &tile, self.raw);
+        let mut features = prepared.unwrap_or_else(|| prepare_labels(self.layer, self.ctx, tf, &style));
+        features.retain_mut(|label| {
+            let f = &mut label.f;
+            f.geometry = tf.scaled_geometry(f.index);
             if point && !self.tiled && f.ty == GeomType::Point && f.geometry.iter().flatten().all(|p| is_outside(*p)) {
-                continue;
+                return false;
             }
-            let FeatureText { text, font_stack } = feature_text(self.layer, self.ctx, &tile, self.raw, &f);
-            if let Some(t) = &text {
+            let text = &label.text;
+            if let Some(t) = text {
                 bucket.has_cursive_text |= t.sections.iter().any(|s| !super::unicode::allows_letter_spacing(&s.text));
             }
-            let icon = if has_icon { feature_icon(self.layer, self.ctx, &tile, self.raw, &f) } else { None };
+            let icon = if has_icon { feature_icon(self.layer, self.ctx, &tile, &style, f) } else { None };
             if text.is_none() && icon.is_none() {
-                continue;
+                return false;
             }
-            let sort_key = sort_prop.map(|p| num(&self.ctx.layout(self.layer, p, Some(&f), &tile)));
-            features.push(SymbolFeature { f, text, font_stack, icon, sort_key });
-        }
+            let sort_key = sort_prop.map(|p| num(&self.ctx.layout(self.layer, p, Some(f), &tile)));
+            label.icon = icon;
+            label.sort_key = sort_key;
+            true
+        });
         if res.placement == "line" {
             let items: Vec<(Option<String>, Vec<P>)> = features
                 .iter()
@@ -567,7 +632,7 @@ impl Builder<'_> {
         // (justification, shaping) in insertion order.
         let mut horizontal: Vec<(&'static str, Shaping)> = Vec::new();
         let mut vertical: Option<Shaping> = None;
-        let keep_upright = self.lay("text-keep-upright", None, &tile).truthy();
+        let keep_upright = self.lay("text-keep-upright", None, &tile).is_truthy();
         let mut text_offset = [0.0, 0.0];
         let variable = self.variable_anchor_offset(f, &tile);
         if let Some(text) = &feature.text {
@@ -1035,7 +1100,7 @@ impl Builder<'_> {
         zoom: f64,
     ) -> [f64; 2] {
         let pack = |v: f64| js_round(v * SIZE_PACK_FACTOR).min(MAX_PACKED_SIZE);
-        let at = |z: f64| num(&prop.eval(z, Some(&f.feature), Some(Ctx::canonical(tile)), self.ctx.global_state));
+        let at = |z: f64| num(&self.ctx.eval(prop, Some(f), tile, z));
         match data {
             SizeData::Source => [pack(at(zoom)), 0.0],
             SizeData::Composite { min_zoom, max_zoom, .. } => [pack(at(*min_zoom)), pack(at(*max_zoom))],

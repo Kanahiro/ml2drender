@@ -145,6 +145,12 @@ impl Renderer {
         with(&self.inner, |r| r.set_keep_buckets(keep))
     }
 
+    /// See `Renderer::trim_tiles`.
+    #[napi]
+    pub fn trim_tiles(&self, keep_parent: bool) -> Result<()> {
+        with(&self.inner, |r| r.trim_tiles(keep_parent))
+    }
+
     /// URLs of the resources still needed before `render`.
     #[napi(ts_return_type = "Promise<string[]>")]
     pub fn needs(&self) -> AsyncTask<Needs> {

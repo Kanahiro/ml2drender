@@ -31,14 +31,13 @@ MapLibre style (style-spec JSON) を**タイルベースの2D表現に限って*
 - `needs()` の段階: style → (TileJSON / GeoJSON / sprite json+png / image) → タイル → (欠落 raster の祖先 / グリフ範囲)。`provide` は現在のビューではなく `needs()` が返した URL の記録と照合する(`needs` と `provide` の間に `set_view` されても取りこぼさない)。`provide(None)` は上流の 404 と同じ意味(vector は空タイル、raster は祖先で代替、グリフ範囲は欠落)。
 - 取得済みバイト列のキャッシュはホストの責務(TS 側は同一 URL の同時取得をまとめるだけ)。
 - 単一スレッド。並列化しない。
-- 採用済みクレート(すべて純 Rust・wasm32 確認済み): `serde_json`, `indexmap`, `unicode-normalization`, `earcut`(earcut.js 3.x の移植。MapLibre と同じ系統), `miniz_oxide`, `png`, `zune-jpeg`, `image-webp`, `jpeg-encoder`(JPEG 書き出し), `i_overlay`(MVT 書き出しのポリゴン結合のみ), `geographiclib-rs`(正距方位図法の測地線のみ。既定の feature は切る), `unicode-bidi`(双方向テキストの埋め込みレベルのみ)。描画は自前のソフトウェア GL(tiny-skia は不採用: GL の AA・合成規則と一致させるため)。
+- 採用済みクレート(すべて純 Rust・wasm32 確認済み): `serde_json`, `indexmap`, `unicode-normalization`, `earcut`(earcut.js 3.x の移植。MapLibre と同じ系統), `miniz_oxide`, `png`, `zune-jpeg`, `image-webp`, `jpeg-encoder`(JPEG 書き出し), `i_overlay`(MVT 書き出しのポリゴン結合のみ), `geographiclib-rs`(正距方位図法の測地線のみ。既定の feature は切る), `unicode-bidi`(双方向テキストの埋め込みレベルのみ), `ml-style-vm`(MIERUNE 製。style-spec の式・レイヤのコンパイルと評価。git の rev で固定), `tinymvt` / `flatgeom`(MVT のデコードと平坦なジオメトリ), `fearless_simd`(SIMD の共通化。wasm32 simd128 / aarch64 NEON / x86_64 のみ)。描画は自前のソフトウェア GL(tiny-skia は不採用: GL の AA・合成規則と一致させるため)。
 - テキストは SDF グリフを自前でしきい値処理して合成(halo / text-opacity もこの層)。MapLibre は HarfBuzz を使わず PBF グリフのメトリクスで自前レイアウトしているので、`shaping` / `placement` のアルゴリズムを再現する。アラビア文字の字形整形と双方向テキストは GL JS 6.9 の組み込み実装(`arabic_shaping.ts` / `bidi.ts`)の移植(`symbol/arabic.rs` / `symbol/bidi.rs`)。結合型・表示形・鏡像・RTL スクリプトの表は `scripts/gen-rtl-data.ts` が UCD から生成する `symbol/rtl_data.rs`(手で編集しない)。フォントスタックにない表示形は元の文字(ラム・アリフは2文字)に戻して描く(GL JS は何も描かない。Cairo などは記号の表示形を持たない)。戻した記号は GPOS がないので、HarfBuzz の GPOS なしの配置と同じく前の字の中央に送り幅なしで重ねる。ラムとアリフの間に書かれた記号も同じく素のまま合字の中央に重ねる(GL JS は中間形にするので、そのタトウィールが合字の後ろに線として残る)。それ以外は、表示形を持つフォントの出力は GL JS と同じ。
 
 ## 構成
 
 - `crates/core/` — crate `ml2drender`。純粋ロジック(sans-IO)。
-  - `expression/` — style-spec 式の移植(パース・型検査・評価)、`function.rs` は実行時の legacy function。
-  - `style/` — レイヤ・プロパティのコンパイル、フィルタ。`spec.json` は v8.json の必要部分(`scripts/trim-spec.ts` で生成)。
+  - `style/` — `ml-style-vm` でレイヤと式をコンパイルし、描画用にフィルタの走査を共有する。式 API は `expression` として再公開。
   - `mvt.rs`(MVT デコード・エンコード、overzoom 分割)、`geojson.rs`(geojson-vt 移植)、`supercluster.rs`(GeoJSON クラスタ)、`tile.rs`(Transform・タイル被覆・URL)、`projection.rs`(投影式と PROJJSON の解釈。内部では PROJJSON を PROJ 文字列相当のパラメータに落として読む)、`reproject.rs`(raster / DEM の warp。頂点から描くレイヤは `Transform::reprojected` 経由で出力座標へ)、`image.rs`(画像デコード・GL 風テクスチャ)、`sprite.rs`(sprite 読み込み)。
   - `render/` — `raster.rs` がソフトウェア GL(三角形・GL ライン・合成・マスク)、`x4.rs` が WASM SIMD で三角形の行を4画素ずつ処理する経路(円・線(破線・パターン・グラデーションなし)・シンボル・単色の塗り)、`mod.rs` / `line.rs` / `raster_layer.rs` / `pattern.rs` が各レイヤのバケット生成とシェーダ再現。
   - `symbol/` — `glyphs.rs`(PBF グリフ)、`shaping.rs`、`layout.rs`(バケット・quad・衝突ボックス)、`placement.rs`(衝突判定)、`projection.rs`(line ラベル)、`draw.rs`(SDF/アイコンのシェーダ)。

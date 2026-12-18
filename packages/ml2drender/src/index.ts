@@ -1,9 +1,12 @@
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
-import { type Backend, BaseMapRenderer, type CoreBox, type CoreView, cacheTtl, fetchResource, type InitOptions as CommonInitOptions, styleJson } from './api.ts';
+import {
+  type Backend, BaseMapRenderer, type CoreBox, type CoreView, cacheTiles, cacheTtl, fetchResource, type InitOptions as CommonInitOptions,
+  styleJson, type TileRetention,
+} from './api.ts';
 
 export type {
   Crs, LngLatBox, OgcTileMatrixSet, ProjectedBox, ProjectedRenderer, QuadTileMatrixSet, RenderedImage, SourceTile,
-  StyleSpecification, Tile, TileMatrix, TileMatrixSet, View,
+  StyleSpecification, Tile, TileMatrix, TileMatrixSet, TileRetention, View,
 } from './api.ts';
 
 /** Options of `MapRenderer.init`. */
@@ -18,10 +21,14 @@ interface WasmExports {
   dealloc(ptr: number, len: number): void;
   out_ptr(): number;
   out_len(): number;
+  style_compile(ptr: number, len: number): number;
+  style_free(handle: number): void;
+  renderer_from_style(style: number, ...view: ViewArgs): number;
   renderer_new(stylePtr: number, styleLen: number, ...view: ViewArgs): number;
   renderer_set_view(handle: number, ...view: ViewArgs): void;
   renderer_set_projected_view(handle: number, projjsonPtr: number, projjsonLen: number, minX: number, minY: number, maxX: number, maxY: number, bearing: number, width: number, height: number, pixelRatio: number, margin: number, tiled: number): number;
   renderer_set_ticket(handle: number, ticket: number): void;
+  renderer_trim_tiles(handle: number, keepParent: number): void;
   renderer_set_keep_buckets(handle: number, keep: number): void;
   renderer_needs(handle: number): number;
   renderer_provide(handle: number, urlPtr: number, urlLen: number, dataPtr: number, dataLen: number, found: number): void;
@@ -48,7 +55,13 @@ interface Core {
   createdAt: number;
   active: number;
   retired: boolean;
+  uses: number;
+  pending: Requests;
 }
+
+type Requests = Map<string, { request: Promise<void>; waiters: Map<Core, number> }>;
+// Bound the lifetime of a zero-TTL core even under continuous traffic.
+const OVERLAP_RENDERS = 16;
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -85,9 +98,47 @@ function withBytes<T>(w: WasmExports, bytes: Uint8Array, call: (ptr: number, len
   new Uint8Array(w.memory.buffer, ptr, bytes.length).set(bytes);
   try {
     return call(ptr, bytes.length);
+  } catch (error) {
+    // A trap may have left the allocator unusable, even in an outer withBytes.
+    if (error instanceof WebAssembly.RuntimeError) brokenInstances.add(w);
+    throw error;
   } finally {
-    w.dealloc(ptr, bytes.length);
+    if (!brokenInstances.has(w)) w.dealloc(ptr, bytes.length);
   }
+}
+
+// Shared renderers have no retained resources. Only their compiled styles can
+// survive a render. Keys are the exact JSON snapshots, including property order.
+const STYLE_LIMIT = 4;
+const styles = new WeakMap<WasmExports, Map<string, number>>();
+
+function compileHandle(w: WasmExports, json: string): number {
+  const handle = withBytes(w, encoder.encode(json), (ptr, len) => w.style_compile(ptr, len));
+  if (!handle) throw new Error(decoder.decode(output(w)));
+  return handle;
+}
+
+// Look up the handle immediately before renderer_from_style, with no await in
+// between. A MapRenderer can outlive any number of evictions.
+function cachedStyle(w: WasmExports, json: string): number {
+  let cache = styles.get(w);
+  if (!cache) {
+    cache = new Map();
+    styles.set(w, cache);
+  }
+  let handle = cache.get(json);
+  if (handle !== undefined) {
+    cache.delete(json);
+  } else {
+    if (cache.size >= STYLE_LIMIT) {
+      const [key, old] = cache.entries().next().value!;
+      cache.delete(key);
+      w.style_free(old);
+    }
+    handle = compileHandle(w, json);
+  }
+  cache.set(json, handle);
+  return handle;
 }
 
 /**
@@ -115,6 +166,7 @@ function sharedWasm(module: WebAssembly.Module | undefined): Promise<WasmExports
 /** Later loads get a new instance. */
 function discardInstance(module: WebAssembly.Module | undefined, instance: Promise<WasmExports>, w: WasmExports) {
   brokenInstances.add(w);
+  styles.delete(w);
   if (instances.get(module) === instance) instances.delete(module);
 }
 
@@ -128,12 +180,12 @@ function viewArgs(view: CoreView | CoreBox): ViewArgs {
 
 /** The core in WASM, with resources fetched once for overlapping renders. */
 class WasmBackend implements Backend {
-  /** The reused core (none with a TTL of 0). */
+  /** The core accepting new renders. */
   private core?: Core;
   /** A trap (Rust panic or out of memory) left the WASM instance in an unknown state. */
   private broken?: unknown;
-  /** Fetches in flight, shared by overlapping renders, with the newest ticket that awaits each. */
-  private readonly pending = new Map<string, { request: Promise<void>; ticket: number }>();
+  /** Downloads shared across overlapping zero-TTL batches. */
+  private readonly pending: Requests = new Map();
   /** Tickets of the renders in progress: WASM keeps the tiles they need (`renderer_set_ticket`). */
   private readonly tickets = new Set<number>();
   private lastTicket = 0;
@@ -141,17 +193,20 @@ class WasmBackend implements Backend {
   private readonly module: WebAssembly.Module | undefined;
   private readonly instance: Promise<WasmExports>;
   private readonly wasm: WasmExports;
-  private readonly style: Uint8Array;
+  /** JSON text with `reuseStyle` (compiled once per instance), else its bytes. */
+  private readonly style: string | Uint8Array;
   private readonly loadResource: NonNullable<InitOptions['loadResource']>;
   private readonly ttlMs: number;
+  private readonly tiles: TileRetention;
 
   constructor(
     module: WebAssembly.Module | undefined,
     instance: Promise<WasmExports>,
     wasm: WasmExports,
-    style: Uint8Array,
+    style: string | Uint8Array,
     loadResource: NonNullable<InitOptions['loadResource']>,
     ttlMs: number,
+    tiles: TileRetention,
   ) {
     this.module = module;
     this.instance = instance;
@@ -159,6 +214,7 @@ class WasmBackend implements Backend {
     this.style = style;
     this.loadResource = loadResource;
     this.ttlMs = ttlMs;
+    this.tiles = tiles;
   }
 
   render(view: CoreView | CoreBox): Promise<Uint8Array<ArrayBuffer>> {
@@ -243,6 +299,7 @@ class WasmBackend implements Backend {
     try {
       // Other renders may move the camera while this one awaits resources.
       for (let round = 0; ; round++) {
+        this.assertUsable();
         this.setView(core.handle, view);
         if (!this.withBytes(source, (ptr, len) => w.renderer_set_export_source(core.handle, ptr, len))) {
           throw new Error(decoder.decode(this.output()));
@@ -259,64 +316,85 @@ class WasmBackend implements Backend {
       if (!finish(core.handle, oldest)) throw new Error(decoder.decode(this.output()));
       // Own the bytes before another render can overwrite or grow WASM memory.
       return this.output();
+    } catch (error) {
+      // Mark the instance before release tries to trim tiles or free the core.
+      if (error instanceof WebAssembly.RuntimeError) brokenInstances.add(w);
+      throw error;
     } finally {
       this.tickets.delete(ticket);
-      this.release(core);
+      if (!brokenInstances.has(w)) this.release(core);
     }
   }
 
-  /**
-   * Fetch `url` once and provide it to `core`, which requested it, before it leaves `pending`. It is
-   * kept for the newest render awaiting it: while any of them is in progress, the oldest ticket in
-   * progress is at most that one.
-   */
+  // Share the download, but deliver it once per core with that core's newest ticket.
+  // Overlapping renders have separate cores only across a TTL or `OVERLAP_RENDERS` boundary.
   private fetch(core: Core, url: string, ticket: number): Promise<void> {
-    const shared = this.pending.get(url);
+    const shared = core.pending.get(url);
     if (shared) {
-      shared.ticket = Math.max(shared.ticket, ticket);
+      shared.waiters.set(core, Math.max(shared.waiters.get(core) ?? 0, ticket));
       return shared.request;
     }
-    const entry = { ticket, request: Promise.resolve() };
+    const w = this.wasm;
+    const waiters = new Map([[core, ticket]]);
+    const entry = { waiters, request: Promise.resolve() };
     entry.request = this.loadResource(url).then((bytes) => {
-      // A freed core was retired by the TTL; its successor fetches again.
-      if (core.retired && core.active === 0) return;
-      this.wasm.renderer_set_ticket(core.handle, entry.ticket);
-      this.withBytes(encoder.encode(url), (urlPtr, urlLen) =>
-        this.withBytes(bytes ?? new Uint8Array(), (dataPtr, dataLen) =>
-          this.wasm.renderer_provide(core.handle, urlPtr, urlLen, dataPtr, dataLen, bytes === null ? 0 : 1)));
-    }).finally(() => this.pending.delete(url));
-    this.pending.set(url, entry);
+      if (brokenInstances.has(w)) return;
+      withBytes(w, encoder.encode(url), (urlPtr, urlLen) =>
+        withBytes(w, bytes ?? new Uint8Array(), (dataPtr, dataLen) => {
+          for (const [target, latest] of waiters) {
+            // A sibling request may have failed and released this core.
+            if (target.active === 0 && target.retired) continue;
+            w.renderer_set_ticket(target.handle, latest);
+            w.renderer_provide(target.handle, urlPtr, urlLen, dataPtr, dataLen, bytes === null ? 0 : 1);
+          }
+        }));
+    }).finally(() => {
+      if (core.pending.get(url) === entry) core.pending.delete(url);
+    });
+    core.pending.set(url, entry);
     return entry.request;
   }
 
   /**
-   * The current WASM renderer, replaced once older than the cache TTL. With a TTL of 0, each
-   * render gets its own, freed when the render ends.
+   * The current WASM renderer, replaced once older than the cache TTL. With a TTL of 0, renders
+   * that overlap share one (up to `OVERLAP_RENDERS`), freed when the last of them ends.
    */
   private acquire(args: ViewArgs): Core {
     this.assertUsable();
     const now = performance.now();
-    if (this.core && now - this.core.createdAt >= this.ttlMs) {
+    const zero = this.ttlMs === 0;
+    if (this.core && (zero ? this.core.uses >= OVERLAP_RENDERS : now - this.core.createdAt >= this.ttlMs)) {
       this.core.retired = true;
       if (this.core.active === 0) this.wasm.renderer_free(this.core.handle);
       this.core = undefined;
     }
     let core = this.core;
     if (!core) {
-      const handle = this.withBytes(this.style, (ptr, len) => this.wasm.renderer_new(ptr, len, ...args));
+      const handle = typeof this.style === 'string'
+        ? this.wasm.renderer_from_style(cachedStyle(this.wasm, this.style), ...args)
+        : this.withBytes(this.style, (ptr, len) => this.wasm.renderer_new(ptr, len, ...args));
       if (!handle) throw new Error(decoder.decode(this.output()));
       // A core that is not reused drops buckets as soon as they are drawn.
       if (this.ttlMs === 0) this.wasm.renderer_set_keep_buckets(handle, 0);
-      core = { handle, createdAt: now, active: 0, retired: this.ttlMs === 0 };
-      if (!core.retired) this.core = core;
+      // Expiring a positive TTL starts a new generation of requests. Zero-TTL
+      // batches may still share downloads with an earlier, active batch.
+      core = { handle, createdAt: now, active: 0, retired: false, uses: 0, pending: zero ? this.pending : new Map() };
+      this.core = core;
     }
     core.active++;
+    core.uses++;
     return core;
   }
 
   private release(core: Core) {
     core.active--;
-    if (core.retired && core.active === 0) this.wasm.renderer_free(core.handle);
+    if (core.active !== 0) return;
+    if (this.ttlMs === 0 && !core.retired) {
+      core.retired = true;
+      if (this.core === core) this.core = undefined;
+    }
+    if (core.retired) this.wasm.renderer_free(core.handle);
+    else if (this.tiles !== 'lru') this.wasm.renderer_trim_tiles(core.handle, this.tiles === 'parent' ? 1 : 0);
   }
 
   private output(): Uint8Array<ArrayBuffer> {
@@ -351,10 +429,12 @@ export class MapRenderer extends BaseMapRenderer {
   /** Snapshot a style object and load the renderer. Resource URLs are passed to `loadResource` as written. */
   static async init(style: StyleSpecification, options: InitOptions = {}): Promise<MapRenderer> {
     const ttlMs = cacheTtl(options);
+    const tiles = cacheTiles(options);
     const loadResource = options.loadResource ?? fetchResource;
-    const prepared = encoder.encode(styleJson(style));
+    const prepared = styleJson(style);
+    const input = options.cache?.reuseStyle ? prepared : encoder.encode(prepared);
     const instance = ttlMs === 0 ? sharedWasm(options.wasm) : loadWasm(options.wasm);
-    const backend = new WasmBackend(options.wasm, instance, await instance, prepared, loadResource, ttlMs);
+    const backend = new WasmBackend(options.wasm, instance, await instance, input, loadResource, ttlMs, tiles);
     return new MapRenderer(backend, structuredClone(style));
   }
 }

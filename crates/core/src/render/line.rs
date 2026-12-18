@@ -2,7 +2,7 @@
 
 use super::raster::{self, Rgba, Target};
 use super::{BucketFeature, Ctx, EXTENT, TileFeatures, color, num};
-use crate::expression::Value;
+use crate::expression::{Environment, Value, style::Paint};
 use crate::mvt::GeomType;
 use crate::style::Layer;
 
@@ -38,9 +38,6 @@ struct Builder {
     line_starts: Vec<usize>,
     /// Each line's `linesofar` per unit of distance (`lineMetrics` clips scale it).
     line_scales: Vec<f64>,
-    triangles: Vec<[u32; 3]>,
-    e1: Option<usize>,
-    e2: Option<usize>,
     distance: f64,
     /// `lineMetrics` clip of the current feature (geojson-vt start/end fractions).
     clip: Option<(f64, f64)>,
@@ -75,7 +72,7 @@ fn dist(a: P, b: P) -> f64 {
     mag(sub(a, b))
 }
 fn js_round(v: f64) -> f64 {
-    crate::expression::value::js_round(v)
+    crate::expression::js::round(v)
 }
 
 /// `Math.round(63 * v)` as stored in the vertex attributes: the extrude bytes go into a
@@ -86,6 +83,20 @@ fn quantize(v: f64) -> i8 {
 }
 
 impl Builder {
+    /// A fan at a round join can advance the same side repeatedly. Replay
+    /// each strip in emission order and reset both sides between paths.
+    fn triangles(&self) -> impl Iterator<Item = [usize; 3]> + '_ {
+        self.line_starts.iter().enumerate().flat_map(move |(k, &start)| {
+            let end = self.line_starts.get(k + 1).copied().unwrap_or(self.vertices.len());
+            let mut sides = [None; 2];
+            (start..end).filter_map(move |i| {
+                let [left, right] = sides;
+                sides[self.vertices[i].up as usize] = Some(i);
+                Some([left?, i, right?])
+            })
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn add_half_vertex(&mut self, p: P, ex: f64, ey: f64, ox: f64, oy: f64, round: bool, up: bool) {
         let total =
@@ -104,15 +115,6 @@ impl Builder {
             uv_x,
             split,
         });
-        let e = self.vertices.len() - 1;
-        if let (Some(e1), Some(e2)) = (self.e1, self.e2) {
-            self.triangles.push([e1 as u32, e as u32, e2 as u32]);
-        }
-        if up {
-            self.e2 = Some(e);
-        } else {
-            self.e1 = Some(e);
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -196,8 +198,6 @@ impl Builder {
         }
         let sharp_corner_offset =
             if overscaling <= 16.0 { SHARP_CORNER_OFFSET * EXTENT / (512.0 * overscaling) } else { 0.0 };
-        self.e1 = None;
-        self.e2 = None;
         let mut current: Option<P> = None;
         let mut prev_vertex: Option<P>;
         let mut prev_normal: Option<P> = None;
@@ -399,6 +399,7 @@ fn offset_near_join(normal: P, offset_normal: P) -> P {
 struct Dash {
     rows: Vec<Vec<u8>>,
     n: usize,
+    full: bool,
     /// Sum of the dasharray, in line widths.
     length: f64,
 }
@@ -491,10 +492,17 @@ fn make_dash(dasharray: &[f64], round: bool) -> Dash {
             }
         }
     }
-    Dash { rows, n, length }
+    // Removing zero-length gaps can leave a single continuous dash, e.g. [2, 0].
+    let full = !round && rows[0].iter().all(|&v| v == 255);
+    Dash { rows, n, full, length }
 }
 
 impl Dash {
+    fn is_solid(&self, gamma: f32, floorwidth: f32) -> bool {
+        // Even a full row can attenuate a thin stroke when smoothstep ends above 1.
+        self.full && gamma > 0.0 && floorwidth > 0.0 && gamma / floorwidth <= 0.5
+    }
+
     /// Bilinear `REPEAT` sample at texture x `u` (0..1 per period) and row offset `r` in
     /// 0..=2n, returning 0..1.
     fn sample(&self, u: f32, r: f32) -> f32 {
@@ -522,23 +530,29 @@ struct Gradient {
 }
 
 impl Gradient {
-    fn new(layer: &Layer, ctx: &Ctx, clips: &[(f64, f64)], width: usize) -> Gradient {
+    fn new(layer: &Layer, clips: &[(f64, f64)], width: usize) -> Gradient {
         let prop = layer.paint("line-gradient");
-        let nearest = matches!(prop, crate::style::PropValue::Expr(e) if e.is_step());
+        let nearest = prop.as_expression().is_some_and(|e| e.is_step());
         let rows = clips
             .iter()
             .map(|&(start, end)| {
                 (0..width)
                     .map(|i| {
                         let t = i as f64 / (width - 1) as f64;
-                        let c = match prop.eval_line_progress(start * (1.0 - t) + end * t, ctx.global_state) {
+                        let c = match prop.evaluate(
+                            &crate::expression::EvalContext::at_zoom(f64::NAN)
+                                .with_line_progress(start * (1.0 - t) + end * t),
+                        ) {
                             Value::Color(c) => c,
                             _ => crate::expression::color::Color::TRANSPARENT,
                         };
-                        let a = (c.a * 255.0).round();
-                        let un = |v: f64| if c.a == 0.0 { 0.0 } else { (v * 255.0 / c.a).round().clamp(0.0, 255.0) };
+                        let [red, green, blue, alpha] = c.premultiplied_rgba();
+                        let a = (alpha * 255.0).round();
+                        let un = |v: f64| {
+                            if alpha == 0.0 { 0.0 } else { (v * 255.0 / alpha).round().clamp(0.0, 255.0) }
+                        };
                         let pm = |v: f64| (un(v) * a / 255.0).round() as u8;
-                        [pm(c.r), pm(c.g), pm(c.b), a as u8]
+                        [pm(red), pm(green), pm(blue), a as u8]
                     })
                     .collect()
             })
@@ -548,7 +562,9 @@ impl Gradient {
 
     /// `CLAMP_TO_EDGE` sample of row `split` (1-based) at `u`.
     fn sample(&self, u: f32, split: usize) -> Rgba {
-        let Some(row) = split.checked_sub(1).and_then(|r| self.rows.get(r)) else { return [0.0; 4] };
+        let Some(row) = split.checked_sub(1).and_then(|r| self.rows.get(r)) else {
+            return [0.0; 4];
+        };
         let w = self.width as f32;
         let texel = |i: i64| row[i.clamp(0, self.width as i64 - 1) as usize].map(|v| v as f32 / 255.0);
         if self.nearest {
@@ -574,30 +590,46 @@ struct LineBucket {
 
 impl LineBucket {
     fn new(layer: &Layer, ctx: &Ctx, tf: &TileFeatures) -> Self {
-        let features = ctx.bucket_features(layer, tf, Some("line-sort-key"));
+        let features = ctx.filtered_features(layer, tf, Some("line-sort-key"), false);
+        let mut paths = super::BucketPaths::default();
         let overscaling = 2f64.powi(tf.tile.overscaled_z as i32 - tf.tile.canonical.z as i32);
         let mut clips: Vec<(f64, f64)> = Vec::new();
         let mut max_line_length: f64 = 0.0;
+        let layout = |f| {
+            let l = |name| ctx.layout(layer, name, f, &tf.tile);
+            (l("line-join"), l("line-cap"), num(&l("line-miter-limit")), num(&l("line-round-limit")))
+        };
+        let shared = ["line-join", "line-cap", "line-miter-limit", "line-round-limit"]
+            .iter()
+            .all(|&name| layer.layout(name).is_feature_constant())
+            .then(|| layout(None));
         let mut lines = Vec::new();
         for (i, f) in
             features.iter().enumerate().filter(|(_, f)| matches!(f.ty, GeomType::LineString | GeomType::Polygon))
         {
-            let l = |name: &str| ctx.layout(layer, name, Some(f), &tf.tile);
             let mut b = Builder { clips: std::mem::take(&mut clips), ..Default::default() };
             let props = &f.feature.properties;
             b.clip = match (props.get(crate::geojson::CLIP_START), props.get(crate::geojson::CLIP_END)) {
-                (Some(s), Some(e)) => Some((num(s), num(e))),
+                (Some(s), Some(e)) => Some((num(&s.to_value()), num(&e.to_value()))),
                 _ => None,
             };
-            let (join, cap) = (l("line-join"), l("line-cap"));
-            for line in super::drawn_geometry(ctx, &tf.tile, &f.geometry).iter() {
+            let local;
+            let (join, cap, miter, round) = match &shared {
+                Some(values) => values,
+                None => {
+                    local = layout(Some(f));
+                    &local
+                }
+            };
+            paths.load(ctx, tf, f);
+            for line in paths.iter() {
                 b.add_line(
                     line,
                     f.ty == GeomType::Polygon,
                     join.as_str().unwrap_or("miter"),
                     cap.as_str().unwrap_or("butt"),
-                    num(&l("line-miter-limit")),
-                    num(&l("line-round-limit")),
+                    *miter,
+                    *round,
                     overscaling,
                 );
             }
@@ -605,16 +637,13 @@ impl LineBucket {
             max_line_length = max_line_length.max(b.max_line_length);
             // The bucket outlives this render; drop the growth slack.
             b.vertices.shrink_to_fit();
-            b.triangles.shrink_to_fit();
             lines.push((i, b));
-        }
-        let mut features = features;
-        for f in &mut features {
-            f.geometry = Vec::new();
         }
         Self { features, lines, clips, max_line_length }
     }
 }
+
+const MIN_OPACITY: f64 = 0.01;
 
 #[allow(clippy::too_many_arguments)]
 pub fn draw_line(
@@ -628,14 +657,55 @@ pub fn draw_line(
     has_pattern: bool,
 ) {
     let dpr = ctx.transform.pixel_ratio;
+    let keys = [
+        Paint::LineOpacity,
+        Paint::LineWidth,
+        Paint::LineGapWidth,
+        Paint::LineOffset,
+        Paint::LineBlur,
+        Paint::LineColor,
+    ];
+    let shared_paint = keys.iter().all(|&key| layer.paint(key).is_feature_constant());
+    let env = Environment::at_zoom(ctx.transform.zoom);
+    let mut scan = None;
     // Dash textures by dasharray and cap (MapLibre's LineAtlas).
     let mut dashes = Vec::new();
     for tf in tiles {
         let bucket = tf.bucket(layer, ctx, || LineBucket::new(layer, ctx, tf));
+        if bucket.lines.is_empty() {
+            continue;
+        }
+        // Layout lives in the bucket. Paint can change at fractional zooms even when the bucket is reused.
+        let paint = |f| {
+            let p = |name| ctx.paint(layer, name, f, &tf.tile);
+            let opacity = num(&p("line-opacity"));
+            if opacity < MIN_OPACITY {
+                return None;
+            }
+            Some(LinePaint {
+                opacity,
+                width: num(&p("line-width")),
+                gap: num(&p("line-gap-width")),
+                offset: num(&p("line-offset")),
+                blur: num(&p("line-blur")),
+                c: color(&p("line-color"), opacity),
+            })
+        };
+        let shared = if shared_paint {
+            let Some(values) = paint(None) else { continue };
+            Some(values)
+        } else {
+            None
+        };
+        // Patterns take over the whole layer. Dashes use the integer camera zoom.
+        let dash = layer.paint("line-dasharray");
+        let dasharray = |f: Option<&BucketFeature>| ctx.eval(dash, f, &tf.tile, ctx.transform.zoom.floor());
+        let shared_dash =
+            if has_pattern { Some(Value::Null) } else { dash.is_feature_constant().then(|| dasharray(None)) };
         let to_world = ctx.tile_to_world(&tf.tile);
         let tr = ctx.translate(layer, "line", &tf.tile);
         let gradient = has_gradient.then(|| {
-            let step = matches!(layer.paint("line-gradient"), crate::style::PropValue::Expr(e) if e.is_step());
+            let step = layer.paint("line-gradient").as_expression().is_some_and(|e| e.is_step());
             let width = if step {
                 let overzoom = if tf.tile.canonical.z == source_maxzoom {
                     (2f64.powf(map_max_zoom - tf.tile.canonical.z as f64)).ceil()
@@ -647,15 +717,46 @@ pub fn draw_line(
             } else {
                 256
             };
-            Gradient::new(layer, ctx, &bucket.clips, width)
+            Gradient::new(layer, &bucket.clips, width)
         });
+        // Start on the first drawable tile and reuse the scan at this paint zoom.
+        if !shared_paint && scan.is_none() {
+            scan = layer
+                .line_plan
+                .get_or_init(|| layer.prepare_properties(keys).map(Box::new))
+                .as_ref()
+                .map(|plan| plan.scan(&env));
+        }
+        if let Some(scan) = &mut scan {
+            scan.set_tile(Ctx::canonical(&tf.tile));
+        }
         for (i, b) in &bucket.lines {
+            let f = &bucket.features[*i];
+            let values = if shared.is_some() {
+                shared
+            } else if let Some(scan) = scan.as_mut() {
+                let row = scan.evaluate(&f.feature);
+                let [opacity, width, gap, offset, blur] = [0, 1, 2, 3, 4].map(|i| num(&row[i]));
+                let values = if opacity < MIN_OPACITY {
+                    None
+                } else {
+                    Some(LinePaint { opacity, width, gap, offset, blur, c: color(&row[5], opacity) })
+                };
+                #[cfg(test)]
+                assert_eq!(values, paint(Some(f)), "{}", layer.id());
+                values
+            } else {
+                paint(Some(f))
+            };
+            let Some(values) = values else { continue };
             draw_feature(
                 target,
                 layer,
                 ctx,
                 tf,
-                &bucket.features[*i],
+                f,
+                values,
+                shared_dash.clone().unwrap_or_else(|| dasharray(Some(f))),
                 b,
                 &to_world,
                 tr,
@@ -670,12 +771,15 @@ pub fn draw_line(
 
 const MAX_TEXTURE_SIZE: u64 = 16384;
 
-fn feature_constant(p: &crate::style::PropValue) -> bool {
-    match p {
-        crate::style::PropValue::Constant(_) => true,
-        crate::style::PropValue::Expr(e) => e.is_feature_constant(),
-        crate::style::PropValue::Function(f) => f.is_zoom_dependent() && !f.is_composite(),
-    }
+#[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
+struct LinePaint {
+    opacity: f64,
+    width: f64,
+    gap: f64,
+    offset: f64,
+    blur: f64,
+    c: Rgba,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -685,6 +789,8 @@ fn draw_feature(
     ctx: &Ctx,
     tf: &TileFeatures,
     f: &BucketFeature,
+    paint: LinePaint,
+    dasharray: Value,
     b: &Builder,
     to_world: &impl Fn(P) -> P,
     tr: P,
@@ -693,20 +799,14 @@ fn draw_feature(
     has_pattern: bool,
     dashes: &mut Vec<(Vec<f64>, bool, Dash)>,
 ) {
-    let p = |name: &str| ctx.paint(layer, name, Some(f), &tf.tile);
-    let l = |name: &str| ctx.layout(layer, name, Some(f), &tf.tile);
-    let opacity = num(&p("line-opacity"));
-    if opacity < 0.01 {
-        return;
-    }
+    let LinePaint { opacity, width, gap, offset, blur, c } = paint;
     let floor_zoom = ctx.transform.zoom.floor();
-    // `line-pattern` takes over the whole layer (the pattern program ignores dashes).
     let pattern = if has_pattern {
         let prop = layer.paint("line-pattern");
         let v = if prop.is_feature_constant() {
-            prop.eval(floor_zoom, None, Some(Ctx::canonical(&tf.tile)), ctx.global_state)
+            ctx.eval(prop, None, &tf.tile, floor_zoom)
         } else {
-            prop.eval(tf.tile.overscaled_z as f64, Some(&f.feature), Some(Ctx::canonical(&tf.tile)), ctx.global_state)
+            ctx.eval(prop, Some(f), &tf.tile, tf.tile.overscaled_z as f64)
         };
         match super::pattern::image_name(&v).and_then(|n| ctx.images.get(&n)) {
             Some(img) => Some(img),
@@ -715,25 +815,13 @@ fn draw_feature(
     } else {
         None
     };
-    let dash = match if pattern.is_some() {
-        Value::Null
-    } else {
-        layer.paint("line-dasharray").eval(
-            floor_zoom,
-            Some(&f.feature),
-            Some(Ctx::canonical(&tf.tile)),
-            ctx.global_state,
-        )
-    } {
+    let dash = match dasharray {
         Value::Array(a) if !a.is_empty() => {
             let d: Vec<f64> = a.iter().map(num).collect();
             // A non-data-driven dasharray uses the layer's cap only if that is constant too.
-            let cap_prop = layer.layout("line-cap");
-            let round = if feature_constant(layer.paint("line-dasharray")) {
-                feature_constant(cap_prop) && l("line-cap").as_str() == Some("round")
-            } else {
-                l("line-cap").as_str() == Some("round")
-            };
+            let round = (!layer.paint("line-dasharray").is_feature_constant()
+                || layer.layout("line-cap").is_feature_constant())
+                && ctx.layout(layer, "line-cap", Some(f), &tf.tile).as_str() == Some("round");
             let i = match dashes.iter().position(|(k, r, _)| *k == d && *r == round) {
                 Some(i) => i,
                 None => {
@@ -746,11 +834,6 @@ fn draw_feature(
         }
         _ => None,
     };
-    let width = num(&p("line-width"));
-    let gap = num(&p("line-gap-width"));
-    let offset = num(&p("line-offset"));
-    let blur = num(&p("line-blur"));
-    let c: Rgba = color(&p("line-color"), opacity);
     // Vertex shader.
     let aa = 1.0 / dpr / 2.0;
     let gapwidth = gap / 2.0;
@@ -819,12 +902,11 @@ fn draw_feature(
     let blur2 = (blur + 1.0 / dpr) as f32;
     let (outset_f, inset_f) = (outset as f32, inset as f32);
     // Dash texture x per vertex: distance in pixels at the integer tile zoom, in dash periods.
-    let floorwidth = num(&layer.paint("line-width").eval(
-        floor_zoom,
-        Some(&f.feature),
-        Some(Ctx::canonical(&tf.tile)),
-        ctx.global_state,
-    ));
+    let floorwidth = if (dash.is_none() && pattern.is_none()) || floor_zoom == ctx.transform.zoom {
+        width
+    } else {
+        num(&ctx.eval(layer.paint("line-width"), Some(f), &tf.tile, floor_zoom))
+    };
     let tileratio = 512.0 * 2f64.powf(floor_zoom.max(0.0) - tf.tile.canonical.z as f64) / EXTENT;
     let (sdfgamma, scale_x) = match (&dash, pattern) {
         // The gradient variant of the shader omits the device pixel ratio.
@@ -840,6 +922,8 @@ fn draw_feature(
         }
         (None, None) => (0.0, 0.0),
     };
+    let floorwidth_f = floorwidth as f32;
+    let dash = dash.filter(|d| !d.is_solid(sdfgamma, floorwidth_f));
     // Projected: the distance on the output, in pixels of the integer zoom like `linesofar * tileratio`.
     let along = (rotations.is_some() && scale_x != 0.0).then(|| {
         edge_anchored(&points, &starts, scale_x / tileratio / dpr / 2f64.powf(ctx.transform.zoom - floor_zoom.max(0.0)))
@@ -854,7 +938,6 @@ fn draw_feature(
         };
         offset_distances(b, along.is_none()).into_iter().map(|d| d * k).collect::<Vec<f64>>()
     });
-    let floorwidth_f = floorwidth as f32;
     let opacity_f = opacity as f32;
     // Projected: segments across a singularity of the projection are left out (see `bent`).
     let broken: Vec<bool> = match rotations {
@@ -876,8 +959,7 @@ fn draw_feature(
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     let line4 = (dash.is_none() && pattern.is_none() && gradient.is_none())
         .then(|| super::x4::Line::new(c, outset_f, inset_f, blur2));
-    for t in &b.triangles {
-        let t = t.map(|i| i as usize);
+    for t in b.triangles() {
         if !broken.is_empty() {
             let k = t.map(|i| point_of[i] as usize);
             let (lo, hi) = (k.iter().min().unwrap(), k.iter().max().unwrap());
@@ -1013,6 +1095,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn triangle_fans_reset_between_paths() {
+        let mut b = Builder::default();
+        for path in [&[false, true, true, true, false][..], &[], &[true, false, false]] {
+            b.line_starts.push(b.vertices.len());
+            for &up in path {
+                b.add_half_vertex([0.0; 2], 0.0, 0.0, 0.0, 0.0, true, up);
+            }
+        }
+        assert_eq!(b.triangles().collect::<Vec<_>>(), [[0, 2, 1], [0, 3, 2], [0, 4, 3], [6, 7, 5]]);
+    }
+
+    #[test]
     fn dashes_restart_at_tile_edges() {
         // A straight line through the tile, starting in either buffer: the tile edges (x = 0 and
         // x = EXTENT) are at whole repeats, up to interpolating across the edge between points.
@@ -1029,6 +1123,98 @@ mod tests {
                 let x = at(edge);
                 assert!((x - x.round()).abs() < 1e-3, "{start} {edge} {x}");
             }
+        }
+    }
+    #[test]
+    fn gapless_dash_requires_full_coverage() {
+        let dash = make_dash(&[2.0, 0.0], false);
+        let gamma = 1.0 / dash.length as f32;
+        assert!(dash.is_solid(gamma, 1.0));
+        assert!(!dash.is_solid(gamma, 0.5));
+        assert!(!dash.is_solid(gamma, 0.0));
+        assert!(raster::smoothstep(-0.5, 1.5, dash.sample(0.25, 0.0)) < 1.0);
+        assert!(!make_dash(&[2.0, 1.0], false).is_solid(gamma, 4.0));
+        assert!(!make_dash(&[2.0, 0.0], true).is_solid(gamma, 4.0));
+        assert!(!make_dash(&[0.0, 0.0], false).is_solid(gamma, 4.0));
+    }
+
+    #[test]
+    fn line_plan_matches_scalar_paint_across_zooms_and_shared_layouts() {
+        use crate::{Renderer, View};
+        use serde_json::json;
+        let features: Vec<_> = (0..16)
+            .map(|i| {
+                let y = 1.0 + f64::from(i);
+                let w = if i == 3 { json!("bad") } else { json!(i % 3 + 1) };
+                json!({"type":"Feature","properties":{"w":w,"kind":i%2},
+                "geometry":{"type":"LineString","coordinates":[[1,y],[24,y]]}})
+            })
+            .collect();
+        let style = json!({"version":8,
+        "sources":{"g":{"type":"geojson","data":{"type":"FeatureCollection","features":features}}},
+        "layers":[
+            {"id":"casing","source":"g","type":"line","paint":{
+                "line-width":["interpolate",["linear"],["zoom"],2,["number",["get","w"]],3,6],
+                "line-color":["match",["get","kind"],1,"red","blue"]
+            }},
+            {"id":"stroke","source":"g","type":"line","paint":{
+                "line-width":["number",["get","w"]],
+                "line-opacity":["match",["get","kind"],1,0.009,0.01],
+                "line-color":"white"
+            }},
+            {"id":"ramp","source":"g","type":"line","paint":{
+                "line-offset":["number",["get","w"]],
+                "line-color":["interpolate",["linear"],["zoom"],2,"orange",3,"purple"]
+            }}
+        ]})
+        .to_string();
+        let view = |zoom| View { center: [12., 8.], zoom, tiled: false, ..View::tile(0, 0, 0, 256) };
+        let mut optimized = Renderer::new(&style, view(2.)).unwrap();
+        let mut scalar = Renderer::new(&style, view(2.)).unwrap();
+        for layer in &scalar.style.layers {
+            layer.line_plan.set(None).unwrap();
+        }
+        for z in [2., 2.75, 2.25, 2.] {
+            optimized.set_view(view(z));
+            scalar.set_view(view(z));
+            let actual = optimized.render().unwrap();
+            assert!(actual.iter().any(|&v| v != 0));
+            assert!(actual == scalar.render().unwrap(), "zoom {z}");
+            let plan = |i: usize| optimized.style.layers[i].line_plan.get().unwrap().as_deref();
+            assert!((0..3).all(|i| plan(i).is_some()));
+        }
+    }
+
+    #[test]
+    fn shared_line_properties_match_per_feature_evaluation() {
+        use crate::{Renderer, View};
+        // Keep the same bucket across fractional zooms. The dash period uses the integer
+        // zoom's width while the stroke itself uses the current camera zoom.
+        let mut style = serde_json::json!({
+            "version": 8,
+            "sources": {"g": {"type": "geojson", "data": {"type": "FeatureCollection", "features": [
+                {"type": "Feature", "properties": {"join": "round", "w": 3}, "geometry": {"type": "LineString", "coordinates": [[-9,1],[0,4],[9,1]]}},
+                {"type": "Feature", "properties": {"join": "round", "w": 3}, "geometry": {"type": "LineString", "coordinates": [[-9,-4],[0,-1],[9,-4]]}}
+            ]}}},
+            "layers": [{"id": "l", "source": "g", "type": "line", "layout": {"line-join": "round"},
+                "paint": {"line-color": "#0088ff", "line-dasharray": [3, 2],
+                    "line-width": ["interpolate", ["linear"], ["zoom"], 2, 3, 3, 11]}}]
+        });
+        let view = |zoom| View { center: [0.0, 0.0], zoom, tiled: false, ..View::tile(0, 0, 0, 256) };
+        let mut shared = Renderer::new(&style.to_string(), view(2.0)).unwrap();
+        style["layers"][0]["layout"]["line-join"] = serde_json::json!(["get", "join"]);
+        style["layers"][0]["paint"]["line-width"][4] = serde_json::json!(["number", ["get", "w"]]);
+        let dynamic = style.to_string();
+        let mut previous = None;
+        for zoom in [2.0, 2.75, 2.25, 2.0] {
+            let mut reference = Renderer::new(&dynamic, view(zoom)).unwrap();
+            assert!(!reference.style.layers[0].paint("line-width").is_feature_constant());
+            shared.set_view(view(zoom));
+            let rgba = shared.render().unwrap();
+            assert!(rgba.iter().any(|&v| v != 0));
+            assert!(rgba == reference.render().unwrap(), "zoom {zoom}");
+            assert!(previous.as_ref() != Some(&rgba));
+            previous = Some(rgba);
         }
     }
 }

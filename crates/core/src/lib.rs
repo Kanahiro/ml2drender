@@ -3,11 +3,15 @@
 //! Host loop: `new` → while `needs()` is non-empty { fetch each; `provide` } → `render`.
 //! Minimal use: `Renderer::new(style, View::tile(z, x, y, 512))` → one XYZ tile image.
 
-pub mod expression;
+use expression::analysis::PropertyKeys;
+use expression::style::LayerType;
+/// MapLibre style expressions, compilation and evaluation.
+pub use ml2drender_style as expression;
 pub(crate) mod geojson;
 mod hash;
 mod image;
 mod mvt;
+mod pbf;
 mod projection;
 mod render;
 mod sprite;
@@ -97,6 +101,7 @@ impl View {
     }
 }
 
+#[derive(Clone)]
 struct TileJson {
     tiles: Vec<String>,
     minzoom: u8,
@@ -108,12 +113,13 @@ struct TileJson {
     encoding: Option<String>,
 }
 
+#[derive(Clone)]
 enum Data {
     /// Waiting for a TileJSON / GeoJSON document at this URL.
     Pending(String),
     Failed,
     Tiled(TileJson),
-    GeoJson(geojson::GeoJsonIndex),
+    GeoJson(Rc<geojson::GeoJsonIndex>),
     /// Image source: URL, corner coordinates (tl, tr, br, bl) and the decoded image.
     Image {
         url: String,
@@ -129,9 +135,17 @@ enum TileData {
     Dem(Rc<render::dem::Dem>),
 }
 
+/// All style layers that consume this source layer share the decoded tile,
+/// including when the camera crosses a zoom boundary.
+#[derive(Clone)]
+struct LayerRequirements {
+    max_zoom: f64,
+    keys: PropertyKeys,
+}
+
 struct Source {
     ty: String,
-    json: J,
+    json: Rc<J>,
     data: Data,
     /// Decoded tiles; `None` when the host could not fetch (or decode) it.
     tiles: HashMap<TileId, Option<TileData>>,
@@ -144,12 +158,16 @@ struct Source {
     /// The latest `Renderer::clock` each data tile (GeoJSON: canonical tile) was needed or
     /// provided at.
     last_used: std::cell::RefCell<HashMap<TileId, u64>>,
+    /// A hot parent can supply many distinct overzoom children. Age those slices separately.
+    slice_last_used: std::cell::RefCell<HashMap<(TileId, TileId), u64>>,
     /// Whether tiles keep every source layer, not only the style's (once exported).
     all_layers: bool,
+    /// Zoom bounds and property reads by MVT layer.
+    requirements: Rc<HashMap<String, LayerRequirements>>,
 }
 
 /// Records that `id` is needed at `clock`: the latest clock wins, whatever the call order.
-fn stamp(last_used: &mut HashMap<TileId, u64>, id: TileId, clock: u64) {
+fn stamp<K: Eq + std::hash::Hash>(last_used: &mut HashMap<K, u64>, id: K, clock: u64) {
     let t = last_used.entry(id).or_insert(clock);
     *t = (*t).max(clock);
 }
@@ -158,6 +176,18 @@ const ZOOM_LEVELS_TO_OVERSCALE: u8 = 4;
 // ponytail: a tile count, not bytes. Dense low-zoom tiles cost far more; bound by size if
 // memory becomes the constraint.
 const MAX_CACHED_TILES: usize = 8;
+
+fn evict_old<K: Copy + Ord + std::hash::Hash>(last_used: &mut HashMap<K, u64>, keep_since: u64) -> hash::HashSet<K> {
+    if last_used.len() <= MAX_CACHED_TILES {
+        return Default::default();
+    }
+    let excess = last_used.len() - MAX_CACHED_TILES;
+    let mut old: Vec<_> = last_used.iter().filter(|&(_, &t)| t < keep_since).map(|(&id, &t)| (t, id)).collect();
+    old.sort_unstable();
+    let evicted: hash::HashSet<_> = old.into_iter().take(excess).map(|(_, id)| id).collect();
+    last_used.retain(|id, _| !evicted.contains(id));
+    evicted
+}
 
 /// Lossless PNG of row-major RGBA8 pixels, e.g. the output of [`Renderer::render`].
 pub fn encode_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Error> {
@@ -225,19 +255,18 @@ pub fn encode_jpeg(rgba: &[u8], width: u32, height: u32, quality: u8) -> Result<
 }
 
 pub struct Renderer {
-    style: style::Style,
+    style: Rc<style::Style>,
     transform: Transform,
     sources: HashMap<String, Source>,
     sprites: sprite::Sprites,
-    /// The style's `sprite`, to pick the sheet again when the pixel ratio changes.
-    sprite: J,
+
     glyphs: symbol::glyphs::Glyphs,
     /// Glyph range URLs returned by `needs()`, with the code points to keep from each, so
     /// `provide()` need not re-evaluate text.
     glyph_urls: std::cell::RefCell<HashMap<String, symbol::glyphs::RangeNeed>>,
-    /// The code points of the text by font stack. They depend on source data and camera, not
+    /// Prepared labels and code points by font stack. They depend on source data and camera, not
     /// on downloaded glyphs.
-    glyph_dependencies: std::cell::RefCell<Option<symbol::glyphs::Dependencies>>,
+    glyph_plan: std::cell::RefCell<Option<symbol::layout::GlyphPlan>>,
     /// Tile URLs returned by `needs()` and not yet provided, with the (source, tile) they fill.
     /// `provide` matches against these, so a view change in between does not lose them.
     requested: std::cell::RefCell<HashMap<String, Vec<(String, TileId)>>>,
@@ -286,7 +315,7 @@ fn cluster_properties(props: &J) -> supercluster::ClusterProperties {
             J::String(op) => serde_json::json!([op, ["accumulated"], ["get", key]]),
             e => e.clone(),
         };
-        let parse = |e: &J| expression::create_expression(e, &J::Null, None).ok();
+        let parse = |e: &J| expression::compile_expression(e, &J::Null, None).ok();
         if let (Some(m), Some(r)) = (parse(map), parse(&reduce)) {
             out.push((key.as_str().into(), m, r));
         }
@@ -301,23 +330,15 @@ fn filter_geojson(data: &J, filter: &J) -> Option<J> {
     {
         return None;
     }
-    let e = expression::create_expression(filter, &serde_json::json!({"type": "boolean"}), None).ok()?;
+    let e = expression::compile_expression(filter, &serde_json::json!({"type": "boolean"}), None).ok()?;
     let keep = |f: &J| {
         let properties = match expression::Value::from_json(&f["properties"]) {
             expression::Value::Object(o) => o,
             _ => Default::default(),
         };
-        let feature = expression::Feature {
-            id: f.get("id").filter(|v| !v.is_null()).map(expression::Value::from_json),
-            properties: expression::Properties::Object(properties),
-            ..Default::default()
-        };
-        let mut ctx = expression::EvalCtx {
-            globals: expression::Globals { zoom: 0.0, ..Default::default() },
-            feature: Some(&feature),
-            ..Default::default()
-        };
-        matches!(e.evaluate(&mut ctx), expression::Value::Bool(true))
+        let mut feature = expression::Feature::new(expression::Properties::Object(properties));
+        feature.id = f.get("id").filter(|v| !v.is_null()).map(expression::Value::from_json);
+        matches!(e.evaluate(&expression::EvalContext::new(&feature)), expression::Value::Bool(true))
     };
     let features: Vec<J> = data["features"].as_array().into_iter().flatten().filter(|f| keep(f)).cloned().collect();
     Some(serde_json::json!({"type": "FeatureCollection", "features": features}))
@@ -333,7 +354,7 @@ fn geojson_index(data: &J, src: &J) -> geojson::GeoJsonIndex {
         max_zoom: src["clusterMaxZoom"]
             .as_f64()
             .filter(|&z| z != 0.0)
-            .map_or(maxzoom - 1.0, expression::value::js_round)
+            .map_or(maxzoom - 1.0, expression::js::round)
             .clamp(0.0, 30.0) as u8,
         min_points: src["clusterMinPoints"].as_f64().filter(|&v| v != 0.0).unwrap_or(2.0).max(2.0) as u32,
         radius: src["clusterRadius"].as_f64().filter(|&v| v != 0.0).unwrap_or(50.0) * scale,
@@ -371,7 +392,7 @@ fn image_tile(coordinates: &[[f64; 2]; 4]) -> (TileId, [[f64; 2]; 4]) {
     let z = (-d.ln() / std::f64::consts::LN_2).floor().max(0.0) as u8;
     let n = (1u64 << z) as f64;
     let id = TileId { z, x: ((min_x + max_x) / 2.0 * n).floor() as u32, y: ((min_y + max_y) / 2.0 * n).floor() as u32 };
-    let round = expression::value::js_round;
+    let round = expression::js::round;
     let corners =
         m.map(|p| [round((p[0] * n - id.x as f64) * render::EXTENT), round((p[1] * n - id.y as f64) * render::EXTENT)]);
     (id, corners)
@@ -419,10 +440,25 @@ fn union(rings: Vec<Vec<[f64; 2]>>) -> Vec<Vec<Vec<[f64; 2]>>> {
     shapes
 }
 
-impl Renderer {
-    /// The style's own `center`/`zoom`/`bearing` are ignored; `view` decides the camera.
-    pub fn new(style_json: &str, view: View) -> Result<Self, Error> {
-        let mut json: J = serde_json::from_str(style_json).map_err(|e| Error::Style(e.to_string()))?;
+/// A parsed style and its inline GeoJSON indexes, reusable by multiple renderers
+/// on the same thread. Each renderer owns its resource requests, tiles and buckets.
+pub struct CompiledStyle {
+    style: Rc<style::Style>,
+    sources: HashMap<String, CompiledSource>,
+}
+
+#[derive(Clone)]
+struct CompiledSource {
+    ty: String,
+    json: Rc<J>,
+    data: Data,
+    requirements: Rc<HashMap<String, LayerRequirements>>,
+}
+
+impl CompiledStyle {
+    /// Compile the style once without fetching any resources.
+    pub fn compile(style_json: &str) -> Result<Self, Error> {
+        let mut json: J = style_json.parse().map_err(|e: serde_json::Error| Error::Style(e.to_string()))?;
         let mut sources = HashMap::default();
         // Moved out of the style, which keeps only what layers need; an inline GeoJSON `data`
         // (which can be large) is dropped once indexed.
@@ -440,7 +476,7 @@ impl Renderer {
                 },
                 "geojson" => match inline {
                     J::String(url) => Data::Pending(url),
-                    data => Data::GeoJson(geojson_index(&data, &src)),
+                    data => Data::GeoJson(Rc::new(geojson_index(&data, &src))),
                 },
                 "image" => {
                     let c = |i: usize| {
@@ -457,32 +493,82 @@ impl Renderer {
                 }
                 _ => Data::Failed,
             };
-            sources.insert(
-                id,
-                Source {
-                    ty,
-                    json: src,
-                    data,
-                    tiles: HashMap::default(),
-                    vector_layers: Default::default(),
-                    buckets: Default::default(),
-                    last_used: Default::default(),
-                    all_layers: false,
-                },
-            );
+            sources.insert(id, CompiledSource { ty, json: Rc::new(src), data, requirements: Default::default() });
         }
-        let sprites = sprite::Sprites::new(&json["sprite"], view.pixel_ratio);
-        let glyphs = symbol::glyphs::Glyphs::new(json["glyphs"].as_str());
-        let sprite = json["sprite"].clone();
+        let style = style::Style::parse(json);
+        let mut consumers = HashMap::default();
+        for layer in &style.layers {
+            if let (Some(id), Some(name)) = (layer.source(), layer.source_layer()) {
+                consumers.entry((id, name)).or_insert_with(Vec::new).push(layer.spec.as_ref());
+            }
+        }
+        for ((id, name), layers) in consumers {
+            if let Some(src) = sources.get_mut(id)
+                && src.ty == "vector"
+            {
+                let max_zoom = layers
+                    .iter()
+                    .filter(|l| l.layer_type() != &LayerType::FillExtrusion)
+                    .map(|l| l.max_zoom())
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let mut keys = PropertyKeys::for_layers(layers);
+                // Source-level IDs are independent of expression property reads.
+                let promote = &src.json["promoteId"];
+                if let PropertyKeys::Known(keys) = &mut keys
+                    && let Some(id) = promote.as_str().or_else(|| promote[name].as_str())
+                {
+                    keys.insert(id.to_owned());
+                }
+                Rc::make_mut(&mut src.requirements).insert(name.to_owned(), LayerRequirements { max_zoom, keys });
+            }
+        }
+        Ok(Self { style: Rc::new(style), sources })
+    }
+}
+
+impl Renderer {
+    /// The style's own `center`/`zoom`/`bearing` are ignored; `view` decides the camera.
+    pub fn new(style_json: &str, view: View) -> Result<Self, Error> {
+        let compiled = CompiledStyle::compile(style_json)?;
+        Ok(Self::build(compiled.style, compiled.sources, view))
+    }
+
+    /// Start a fresh renderer from a compiled style. The renderer can outlive the style handle.
+    pub fn from_style(compiled: &CompiledStyle, view: View) -> Self {
+        Self::build(compiled.style.clone(), compiled.sources.clone(), view)
+    }
+
+    fn build(style: Rc<style::Style>, definitions: HashMap<String, CompiledSource>, view: View) -> Self {
+        let sprites = sprite::Sprites::new(&style.json["sprite"], view.pixel_ratio);
+        let glyphs = symbol::glyphs::Glyphs::new(style.json["glyphs"].as_str());
+        let sources = definitions
+            .into_iter()
+            .map(|(id, def)| {
+                (
+                    id,
+                    Source {
+                        ty: def.ty,
+                        json: def.json,
+                        data: def.data,
+                        requirements: def.requirements,
+                        tiles: HashMap::default(),
+                        vector_layers: Default::default(),
+                        buckets: Default::default(),
+                        last_used: Default::default(),
+                        slice_last_used: Default::default(),
+                        all_layers: false,
+                    },
+                )
+            })
+            .collect();
         let mut r = Self {
-            style: style::Style::parse(json),
+            style,
             transform: Transform::new([0.0; 2], 0.0, 0.0, 1.0, 1.0, 1.0),
             sources,
             sprites,
-            sprite,
             glyphs,
             glyph_urls: Default::default(),
-            glyph_dependencies: Default::default(),
+            glyph_plan: Default::default(),
             requested: Default::default(),
             clock: 0,
             view,
@@ -493,12 +579,12 @@ impl Renderer {
             export: None,
         };
         r.set_max_zoom(22.0);
-        Ok(r)
+        r
     }
 
     /// MapLibre's `maxZoom` map option: clamps the camera zoom and bounds tile slicing.
     pub fn set_max_zoom(&mut self, max_zoom: f64) {
-        *self.glyph_dependencies.get_mut() = None;
+        *self.glyph_plan.get_mut() = None;
         self.max_zoom = max_zoom;
         let v = self.view;
         let zoom = v.zoom.clamp(tile::MIN_ZOOM, max_zoom);
@@ -520,12 +606,12 @@ impl Renderer {
         if view == self.view {
             if view.tiled != tiled {
                 // Tiles keep more points (see `tile_layers`), whose text may need more glyphs.
-                *self.glyph_dependencies.get_mut() = None;
+                *self.glyph_plan.get_mut() = None;
             }
             return;
         }
-        if view.pixel_ratio != self.view.pixel_ratio && !self.sprite.is_null() {
-            self.sprites = sprite::Sprites::new(&self.sprite, view.pixel_ratio);
+        if view.pixel_ratio != self.view.pixel_ratio && !self.style.json["sprite"].is_null() {
+            self.sprites = sprite::Sprites::new(&self.style.json["sprite"], view.pixel_ratio);
         }
         self.view = view;
         self.clock += 1;
@@ -565,7 +651,7 @@ impl Renderer {
         self.projected = Some((view.clone(), Rc::new(warp)));
         self.set_max_zoom(self.max_zoom);
         if view.tiled != tiled {
-            *self.glyph_dependencies.get_mut() = None;
+            *self.glyph_plan.get_mut() = None;
         }
         Ok(())
     }
@@ -589,7 +675,7 @@ impl Renderer {
                 src.all_layers = true;
                 src.tiles.clear();
                 src.vector_layers.get_mut().clear();
-                *self.glyph_dependencies.get_mut() = None;
+                *self.glyph_plan.get_mut() = None;
             }
         }
         self.export = source.map(String::from);
@@ -691,7 +777,7 @@ impl Renderer {
         let mut layers: Vec<mvt::Layer> = Vec::new();
         // The pieces of polygons the source tiles cut, by layer and properties (ids need not be the
         // same in each tile), with the longest segment of their tiles and their id if they share it.
-        let mut cut: hash::IndexMap<(String, String), (mvt::Feature, Vec<Vec<[f64; 2]>>, f64, Option<J>)> =
+        let mut cut: hash::IndexMap<(String, String), (mvt::Feature, Vec<Vec<[f64; 2]>>, f64, Option<u64>)> =
             Default::default();
         for (rt, tl, _) in self.tile_layers(src) {
             let n = (1u64 << rt.canonical.z) as f64;
@@ -730,9 +816,14 @@ impl Renderer {
                                 .iter()
                                 .map(|(k, v)| (k.to_string(), v.to_json()))
                                 .collect::<serde_json::Map<_, _>>();
-                            let id = f.id.as_ref().map(|v| v.to_json());
+                            let id = f.id.as_ref().and_then(mvt::FeatureId::wire_id);
                             let entry = cut.entry((name.clone(), J::Object(props).to_string())).or_insert_with(|| {
-                                (mvt::Feature { geometry: vec![], ..f.clone() }, vec![], 0.0, id.clone())
+                                (
+                                    mvt::Feature { geometry: mvt::Geometry::Ready(Default::default()), ..f.clone() },
+                                    vec![],
+                                    0.0,
+                                    id,
+                                )
                             });
                             entry.1.extend(to_world(&geom));
                             entry.2 = f64::max(entry.2, 1.0 / n / 32.0);
@@ -744,7 +835,10 @@ impl Renderer {
                         // Whole, unclipped.
                         let geometry = warp.project(f.ty, to_world(&geom), 1.0 / n / 32.0, EXTENT, BUFFER);
                         if !geometry.is_empty() {
-                            layers[index].features.push(mvt::Feature { geometry, ..f.clone() });
+                            layers[index].features.push(mvt::Feature {
+                                geometry: mvt::Geometry::Ready(geometry.into_iter().collect()),
+                                ..f.clone()
+                            });
                         }
                         continue;
                     }
@@ -752,7 +846,10 @@ impl Renderer {
                     let geom = mvt::clip_axis(&mvt::clip_axis(&geom, f.ty, 0.0, e, 0), f.ty, 0.0, e, 1);
                     let geometry = warp.project(f.ty, to_world(&geom), 1.0 / n / 32.0, EXTENT, BUFFER);
                     if !geometry.is_empty() {
-                        layers[index].features.push(mvt::Feature { geometry, ..f.clone() });
+                        layers[index].features.push(mvt::Feature {
+                            geometry: mvt::Geometry::Ready(geometry.into_iter().collect()),
+                            ..f.clone()
+                        });
                     }
                 }
             }
@@ -763,28 +860,67 @@ impl Renderer {
             for shape in union(rings) {
                 let geometry = warp.project(mvt::GeomType::Polygon, shape, segment, EXTENT, BUFFER);
                 if !geometry.is_empty() {
-                    let id = id.as_ref().and_then(J::as_f64).map(expression::Value::Number);
-                    layer.features.push(mvt::Feature { geometry, id, ..feature.clone() });
+                    let id = id.map(mvt::FeatureId::Mvt);
+                    layer.features.push(mvt::Feature {
+                        geometry: mvt::Geometry::Ready(geometry.into_iter().collect()),
+                        id,
+                        ..feature.clone()
+                    });
                 }
             }
         }
         mvt::encode(&layers)
     }
 
+    /// Release tile data after the last outstanding render or export finishes.
+    /// Keeps the style, source definitions, sprites and glyphs. With `keep_parent`,
+    /// each source may also keep one vector tile sliced for the current view.
+    /// This discards outstanding tile requests, so do not call it between fetch rounds.
+    pub fn trim_tiles(&mut self, keep_parent: bool) {
+        self.requested.get_mut().clear();
+        self.glyph_urls.get_mut().clear();
+        *self.glyph_plan.get_mut() = None;
+        for src in self.sources.values_mut() {
+            let slices = src.slice_last_used.get_mut();
+            // Break ties deterministically when a view spans several parents.
+            let parent = if keep_parent {
+                slices
+                    .iter()
+                    .filter(|&(&(id, _), &ticket)| {
+                        ticket == self.clock && matches!(src.tiles.get(&id), Some(Some(TileData::Vector(_))))
+                    })
+                    .map(|(&(id, _), _)| id)
+                    .min()
+            } else {
+                None
+            };
+            src.tiles.retain(|id, _| Some(*id) == parent);
+            src.last_used.get_mut().retain(|id, _| Some(*id) == parent);
+            slices.clear();
+            src.vector_layers.get_mut().clear();
+            src.buckets.get_mut().clear();
+        }
+    }
+
     /// Drops the least recently needed tiles of each source beyond `MAX_CACHED_TILES`, with
     /// everything built from them. Tiles needed at `keep_since` or later stay.
     fn evict(&mut self, keep_since: u64) {
         for src in self.sources.values_mut() {
-            let last_used = src.last_used.get_mut();
-            let Some(excess) = last_used.len().checked_sub(MAX_CACHED_TILES).filter(|&n| n > 0) else { continue };
-            let mut old: Vec<(u64, TileId)> =
-                last_used.iter().filter(|&(_, &t)| t < keep_since).map(|(&id, &t)| (t, id)).collect();
-            old.sort_unstable();
-            let evicted: hash::HashSet<TileId> = old.into_iter().take(excess).map(|(_, id)| id).collect();
-            last_used.retain(|id, _| !evicted.contains(id));
-            src.tiles.retain(|id, _| !evicted.contains(id));
-            src.vector_layers.get_mut().retain(|(data, _, _), _| !evicted.contains(data));
-            src.buckets.get_mut().retain(|(data, _, _), _| !evicted.contains(data));
+            let evicted = evict_old(src.last_used.get_mut(), keep_since);
+            let slices = src.slice_last_used.get_mut();
+            if !evicted.is_empty() {
+                src.tiles.retain(|id, _| !evicted.contains(id));
+                slices.retain(|(data, _), _| !evicted.contains(data));
+            }
+            // A child can own a full set of geometry buckets even when
+            // every child uses the same cached parent tile.
+            let expired = evict_old(slices, keep_since);
+            if evicted.is_empty() && expired.is_empty() {
+                continue;
+            }
+            let keep = |data, tile| !evicted.contains(&data) && !expired.contains(&(data, tile));
+            src.vector_layers.get_mut().retain(|&(data, tile, _), _| keep(data, tile));
+            src.buckets.get_mut().retain(|&(data, tile, _), _| keep(data, tile));
         }
     }
 
@@ -802,8 +938,8 @@ impl Renderer {
         self.style
             .layers
             .iter()
-            .filter(|l| !l.is_hidden(self.transform.zoom, &self.style.global_state))
-            .filter_map(|l| l.source.as_deref())
+            .filter(|l| !l.is_hidden(&expression::EvalContext::at_zoom(self.transform.zoom)))
+            .filter_map(|l| l.source())
             .collect()
     }
 
@@ -930,6 +1066,9 @@ impl Renderer {
                     Some(Some(_)) => {
                         stamp(&mut last_used, id, self.clock);
                         let canonical = if id == Self::data_tile(tj, t.canonical) { t.canonical } else { id };
+                        if canonical != id {
+                            stamp(&mut src.slice_last_used.borrow_mut(), (id, canonical), self.clock);
+                        }
                         let overscaled_z = if canonical == t.canonical { t.overscaled_z } else { canonical.z };
                         draw.insert((RenderTile { overscaled_z, wrap: t.wrap, canonical }, id));
                         break;
@@ -990,7 +1129,7 @@ impl Renderer {
     }
 
     fn ctx(&self) -> render::Ctx<'_> {
-        render::Ctx::new(&self.transform, &self.style.global_state, &self.sprites.images)
+        render::Ctx::new(&self.transform, &self.sprites.images)
     }
 
     /// Glyph ranges still to fetch for the text of the loaded tiles. Text is only known once
@@ -999,26 +1138,31 @@ impl Renderer {
         if self.glyphs.url.is_none() {
             return vec![];
         }
-        if let Some(deps) = self.glyph_dependencies.borrow().as_ref() {
-            return self.glyphs.needs(deps);
+        if let Some(plan) = self.glyph_plan.borrow().as_ref() {
+            return self.glyphs.needs(&plan.dependencies);
         }
         let ctx = self.ctx();
-        let mut deps = symbol::glyphs::Dependencies::new();
+        let mut plan = symbol::layout::GlyphPlan::default();
         let no_mask = render::raster::Mask::empty();
-        for layer in &self.style.layers {
-            if layer.ty != "symbol" || layer.is_hidden(self.transform.zoom, &self.style.global_state) {
+        for (index, layer) in self.style.layers.iter().enumerate() {
+            if layer.layer_type() != &LayerType::Symbol
+                || layer.is_hidden(&expression::EvalContext::at_zoom(self.transform.zoom))
+            {
                 continue;
             }
-            let Some(src) = layer.source.as_deref().and_then(|s| self.sources.get(s)) else { continue };
-            let raw = self.style.layer_json(&layer.id);
+            let Some(src) = layer.source().and_then(|s| self.sources.get(s)) else { continue };
+            let raw = self.style.layer_json(layer);
             for (rt, tl, _) in self.tile_layers(src) {
                 let Some(l) = self.source_layer(src, layer, tl.as_deref()) else { continue };
                 let tf = render::TileFeatures { tile: rt, mask: &no_mask, layer: l, buckets: None };
-                symbol::layout::glyph_dependencies(layer, &ctx, &tf, raw, &mut deps);
+                if let Some(labels) = symbol::layout::glyph_dependencies(layer, &ctx, &tf, raw, &mut plan.dependencies)
+                {
+                    plan.labels.insert((index, rt), labels);
+                }
             }
         }
-        let needs = self.glyphs.needs(&deps);
-        *self.glyph_dependencies.borrow_mut() = Some(deps);
+        let needs = self.glyphs.needs(&plan.dependencies);
+        *self.glyph_plan.borrow_mut() = Some(plan);
         needs
     }
 
@@ -1043,7 +1187,7 @@ impl Renderer {
         let render_tiles: Vec<RenderTile> = layers_by_tile.iter().map(|r| r.0).collect();
         let masks = ctx.masks(&render_tiles, w, h);
         // Without a margin every pixel is inside: no tile to skip.
-        let skip_outside = matches!(layer.ty.as_str(), "fill" | "line") && inside != [0, 0, w, h];
+        let skip_outside = matches!(layer.layer_type(), LayerType::Fill | LayerType::Line) && inside != [0, 0, w, h];
         let tiles_inside = skip_outside.then(|| ctx.tiles_inside(&render_tiles, w, h, inside));
         let tiles: Vec<render::TileFeatures> = layers_by_tile
             .iter()
@@ -1062,18 +1206,19 @@ impl Renderer {
 
     /// `*-layer-opacity`, if the layer type has one.
     fn layer_opacity(&self, layer: &style::Layer) -> Option<f64> {
-        let p = layer.paint.get(&format!("{}-layer-opacity", layer.ty))?;
-        Some(render::num(&p.eval(self.transform.zoom, None, None, &self.style.global_state)))
+        let p = layer.paint(layer.layer_type().layer_opacity_key()?);
+        Some(render::num(&p.evaluate(&expression::EvalContext::at_zoom(self.transform.zoom))))
     }
 
     /// `*-layer-blend` (`normal` if the layer type has none).
     fn layer_blend(&self, layer: &style::Layer) -> render::raster::LayerBlend {
         layer
-            .paint
-            .get(&format!("{}-layer-blend", layer.ty))
+            .layer_type()
+            .layer_blend_key()
+            .map(|key| layer.paint(key))
             .and_then(|p| {
                 render::raster::LayerBlend::parse(
-                    p.eval(self.transform.zoom, None, None, &self.style.global_state).as_str()?,
+                    p.evaluate(&expression::EvalContext::at_zoom(self.transform.zoom)).as_str()?,
                 )
             })
             .unwrap_or(render::raster::LayerBlend::Normal)
@@ -1093,11 +1238,26 @@ impl Renderer {
                             .entry((rt.canonical, rt.canonical, false))
                             .or_insert_with(|| Rc::new(vec![g.tile(rt.canonical.z, rt.canonical.x, rt.canonical.y)])),
                     )),
-                    Data::Tiled(_) => match src.tiles.get(&data_id).cloned().flatten() {
+                    Data::Tiled(tj) => match src.tiles.get(&data_id).cloned().flatten() {
                         Some(TileData::Vector(ls)) if data_id == rt.canonical => Some(ls),
                         Some(TileData::Vector(ls)) => {
                             let slice = || {
-                                Rc::new(ls.iter().map(|l| mvt::slice_layer(l, data_id, rt.canonical, points)).collect())
+                                // Later views reuse this slice. Its canonical zoom is
+                                // a lower bound on covering zoom, even when overscaling is clamped.
+                                let offset = (512.0 / tj.tile_size).log2();
+                                let keep = |l: &&mvt::Layer| {
+                                    src.all_layers
+                                        || !src
+                                            .requirements
+                                            .get(&l.name)
+                                            .is_some_and(|req| req.max_zoom + offset < f64::from(rt.canonical.z))
+                                };
+                                Rc::new(
+                                    ls.iter()
+                                        .filter(keep)
+                                        .map(|l| mvt::slice_layer(l, data_id, rt.canonical, points))
+                                        .collect(),
+                                )
                             };
                             let key = (data_id, rt.canonical, points);
                             Some(Rc::clone(src.vector_layers.borrow_mut().entry(key).or_insert_with(slice)))
@@ -1123,7 +1283,7 @@ impl Renderer {
         let ls = layers?;
         match &src.data {
             Data::GeoJson(_) => ls.first(),
-            _ => ls.iter().find(|l| Some(l.name.as_str()) == layer.source_layer.as_deref()),
+            _ => ls.iter().find(|l| Some(l.name.as_str()) == layer.source_layer()),
         }
     }
 
@@ -1146,7 +1306,7 @@ impl Renderer {
                     changed = true;
                     let doc = bytes.and_then(|b| serde_json::from_slice::<J>(b).ok());
                     src.data = match (doc, src.ty.as_str()) {
-                        (Some(doc), "geojson") => Data::GeoJson(geojson_index(&doc, &src.json)),
+                        (Some(doc), "geojson") => Data::GeoJson(Rc::new(geojson_index(&doc, &src.json))),
                         (Some(doc), _) => Data::Tiled(tilejson_from(&doc, &src.json)),
                         (None, _) => Data::Failed,
                     };
@@ -1174,15 +1334,15 @@ impl Renderer {
                                 .map(|d| TileData::Dem(Rc::new(d))),
                             _ if raster => None,
                             _ => {
-                                let all = src.all_layers;
-                                let used = |name: &[u8]| {
-                                    let name = String::from_utf8_lossy(name);
-                                    all || self.style.layers.iter().any(|l| {
-                                        l.source.as_deref() == Some(id) && l.source_layer.as_deref() == Some(&*name)
-                                    })
+                                let used = |name: &str| {
+                                    if src.all_layers {
+                                        Some(&PropertyKeys::All)
+                                    } else {
+                                        src.requirements.get(name).map(|req| &req.keys)
+                                    }
                                 };
                                 Some(TileData::Vector(Rc::new(
-                                    bytes.and_then(|b| mvt::decode(b, used)).unwrap_or_default(),
+                                    bytes.and_then(|b| mvt::decode_selected(b, used)).unwrap_or_default(),
                                 )))
                             }
                         };
@@ -1200,7 +1360,7 @@ impl Renderer {
             }
         }
         if changed {
-            *self.glyph_dependencies.get_mut() = None;
+            *self.glyph_plan.get_mut() = None;
         }
     }
 
@@ -1221,12 +1381,21 @@ impl Renderer {
         let t = &self.transform;
         let (w, h) = ((t.width * t.pixel_ratio).round() as usize, (t.height * t.pixel_ratio).round() as usize);
         let visible: Vec<bool> =
-            self.style.layers.iter().map(|l| !l.is_hidden(t.zoom, &self.style.global_state)).collect();
+            self.style.layers.iter().map(|l| !l.is_hidden(&expression::EvalContext::at_zoom(t.zoom))).collect();
         // In a projected view the Mercator picture (rasters and DEMs) is warped into `out` before
         // each layer drawn directly (and at the end); those layers are drawn with `out_ctx`.
         let warp = self.projected.as_ref().map(|(_, w)| Rc::clone(w));
         let direct = |l: &style::Layer| {
-            warp.is_some() && matches!(l.ty.as_str(), "symbol" | "fill" | "line" | "circle" | "heatmap" | "background")
+            warp.is_some()
+                && matches!(
+                    l.layer_type(),
+                    LayerType::Symbol
+                        | LayerType::Fill
+                        | LayerType::Line
+                        | LayerType::Circle
+                        | LayerType::Heatmap
+                        | LayerType::Background
+                )
         };
         // The Mercator picture, unless a projected view has no layer drawn in it.
         let mercator_drawn = warp.is_none() || self.style.layers.iter().zip(&visible).any(|(l, v)| *v && !direct(l));
@@ -1246,8 +1415,7 @@ impl Renderer {
             o
         });
         let out_transform = warp.as_ref().map(|w| t.reprojected(Rc::clone(w)));
-        let out_ctx =
-            out_transform.as_ref().map(|ot| render::Ctx::new(ot, &self.style.global_state, &self.sprites.images));
+        let out_ctx = out_transform.as_ref().map(|ot| render::Ctx::new(ot, &self.sprites.images));
         let out_ctx = out_ctx.as_ref().unwrap_or(&ctx);
         let (symbol_layers, leader_of, placements) = self.place_symbols(out_ctx);
         // Heatmaps drawn so far: MapLibre draws them without depth test, so they stay on top of
@@ -1264,14 +1432,15 @@ impl Renderer {
         // `out` before the next layer drawn directly, and at the end.
         let mut warped_pending = false;
         // Without `keep_buckets`: the last layer drawing each (source, layout group)'s buckets.
-        let mut last_bucket_use: HashMap<(&str, &str), usize> = HashMap::default();
+        let mut last_bucket_use: HashMap<(&str, usize), usize> = HashMap::default();
         if !self.keep_buckets {
             for (i, layer) in self.style.layers.iter().enumerate() {
                 if visible[i]
-                    && matches!(layer.ty.as_str(), "fill" | "line")
-                    && let Some(src) = layer.source.as_deref()
+                    && matches!(layer.layer_type(), LayerType::Fill | LayerType::Line)
+                    && self.layer_opacity(layer) != Some(0.0)
+                    && let Some(src) = layer.source()
                 {
-                    last_bucket_use.insert((src, layer.layout_group.as_str()), i);
+                    last_bucket_use.insert((src, layer.layout_group_index()), i);
                 }
             }
         }
@@ -1279,11 +1448,12 @@ impl Renderer {
             if !visible[i] {
                 continue;
             }
-            let raw = self.style.layer_json(&layer.id);
+            let raw = self.style.layer_json(layer);
             let direct = direct(layer);
             // A raster blending with the map, which a projected view holds in `out`.
-            let blended_raster =
-                warp.is_some() && layer.ty == "raster" && self.layer_blend(layer) != render::raster::LayerBlend::Normal;
+            let blended_raster = warp.is_some()
+                && layer.layer_type() == &LayerType::Raster
+                && self.layer_blend(layer) != render::raster::LayerBlend::Normal;
             if let (Some(wp), Some(o), true) = (&warp, &mut out, (direct || blended_raster) && warped_pending) {
                 wp.composite(&mut target, t, o);
                 warped_pending = false;
@@ -1291,7 +1461,7 @@ impl Renderer {
             warped_pending |= warp.is_some() && !direct;
             if let (Some(wp), Some(o), true) = (&warp, &mut out, blended_raster) {
                 // Drawn alone into the Mercator picture, warped, then blended into `out`.
-                let Some(src) = layer.source.as_deref().and_then(|s| self.sources.get(s)) else { continue };
+                let Some(src) = layer.source().and_then(|s| self.sources.get(s)) else { continue };
                 let (w, h) = (target.w, target.h);
                 self.draw_raster(&mut target, layer, &ctx, src, w, h);
                 let mut off = render::raster::Target { clip: o.clip, ..render::raster::Target::new(o.w, o.h) };
@@ -1310,28 +1480,31 @@ impl Renderer {
                 render::heatmap::reapply(main, &heatmaps);
                 main.opaque = vec![false; lw * lh];
             }
-            if layer.ty == "background" {
+            if layer.layer_type() == &LayerType::Background {
                 if !opaque_drawn[i] {
                     render::draw_background(main, layer, lctx, raw, render::Pass::All);
                 }
                 continue;
             }
-            if layer.ty == "symbol" {
-                if let Some(&i) = leader_of.get(layer.id.as_str()) {
+            if layer.layer_type() == &LayerType::Symbol {
+                if let Some(&i) = leader_of.get(layer.id()) {
                     symbol::draw::draw_symbol_layer(main, layer, lctx, raw, &symbol_layers[i].2, &placements[i]);
                 }
                 continue;
             }
-            if layer.ty == "hillshade" || layer.ty == "color-relief" {
-                if let Some(src) = layer.source.as_deref().and_then(|s| self.sources.get(s)) {
+            if layer.layer_type() == &LayerType::Hillshade || layer.layer_type() == &LayerType::ColorRelief {
+                if let Some(src) = layer.source().and_then(|s| self.sources.get(s)) {
                     self.draw_dem_layer(main, layer, lctx, src, lw, lh);
                 }
                 continue;
             }
-            if !matches!(layer.ty.as_str(), "fill" | "line" | "circle" | "raster" | "heatmap") {
+            if !matches!(
+                layer.layer_type(),
+                LayerType::Fill | LayerType::Line | LayerType::Circle | LayerType::Raster | LayerType::Heatmap
+            ) {
                 continue;
             }
-            let Some(src) = layer.source.as_deref().and_then(|s| self.sources.get(s)) else { continue };
+            let Some(src) = layer.source().and_then(|s| self.sources.get(s)) else { continue };
             // `*-layer-opacity` and `*-layer-blend`: the layer is drawn offscreen, then composited.
             let layer_opacity = self.layer_opacity(layer).unwrap_or(1.0);
             let blend = self.layer_blend(layer);
@@ -1341,7 +1514,7 @@ impl Renderer {
             let clip = main.clip;
             let mut offscreen = (layer_opacity < 1.0 || blend != render::raster::LayerBlend::Normal)
                 .then(|| render::raster::Target { clip, ..render::raster::Target::new(lw, lh) });
-            if layer.ty == "raster" {
+            if layer.layer_type() == &LayerType::Raster {
                 self.draw_raster(offscreen.as_mut().unwrap_or(&mut *main), layer, lctx, src, lw, lh);
                 if let Some(off) = &offscreen {
                     main.composite(off, 1.0, blend);
@@ -1349,8 +1522,8 @@ impl Renderer {
                 continue;
             }
             let dest = offscreen.as_mut().unwrap_or(&mut *main);
-            self.with_tiles(lctx, src, layer, (lw, lh, clip), |tiles| match layer.ty.as_str() {
-                "fill" => {
+            self.with_tiles(lctx, src, layer, (lw, lh, clip), |tiles| match layer.layer_type() {
+                LayerType::Fill => {
                     render::draw_fill(
                         dest,
                         layer,
@@ -1360,7 +1533,7 @@ impl Renderer {
                         if opaque_drawn[i] { render::Pass::Translucent } else { render::Pass::All },
                     );
                 }
-                "line" => {
+                LayerType::Line => {
                     let source_maxzoom = match &src.data {
                         Data::Tiled(tj) => tj.maxzoom,
                         Data::GeoJson(g) => g.maxzoom(),
@@ -1379,23 +1552,20 @@ impl Renderer {
                         has_pattern,
                     )
                 }
-                "circle" => render::draw_circle(dest, layer, lctx, tiles),
-                "heatmap" => {
+                LayerType::Circle => render::draw_circle(dest, layer, lctx, tiles),
+                LayerType::Heatmap => {
                     let colors = render::heatmap::draw_heatmap(dest, layer, lctx, tiles);
                     render::heatmap::blend(dest, &colors, None);
                     heatmaps.push(colors);
                 }
                 _ => {}
             });
-            if let Some(&last) =
-                last_bucket_use.get(&(layer.source.as_deref().unwrap_or(""), layer.layout_group.as_str()))
+            if let Some(&last) = last_bucket_use.get(&(layer.source().unwrap_or(""), layer.layout_group_index()))
                 && last == i
             {
-                let projected = format!("{}\0projected", layer.layout_group);
+                let key = render::BucketKey::geometry(layer, lctx);
                 for buckets in src.buckets.borrow().values() {
-                    let mut buckets = buckets.borrow_mut();
-                    buckets.remove(&layer.layout_group);
-                    buckets.remove(&projected);
+                    buckets.borrow_mut().remove(&key);
                 }
             }
             if let Some(off) = &offscreen {
@@ -1439,15 +1609,16 @@ impl Renderer {
         let mut symbol_layers: Vec<(&style::Layer, &serde_json::Value, Vec<Rc<symbol::layout::SymbolBucket>>)> =
             Vec::new();
         let mut leader_of: HashMap<&str, usize> = HashMap::default();
-        for layer in &self.style.layers {
-            if layer.ty != "symbol" || layer.is_hidden(t.zoom, &self.style.global_state) {
+        let mut labels = self.glyph_plan.borrow_mut().as_mut().map(|plan| std::mem::take(&mut plan.labels));
+        for (index, layer) in self.style.layers.iter().enumerate() {
+            if layer.layer_type() != &LayerType::Symbol || layer.is_hidden(&expression::EvalContext::at_zoom(t.zoom)) {
                 continue;
             }
-            let Some(src) = layer.source.as_deref().and_then(|s| self.sources.get(s)) else { continue };
-            let raw = self.style.layer_json(&layer.id);
+            let Some(src) = layer.source().and_then(|s| self.sources.get(s)) else { continue };
+            let raw = self.style.layer_json(layer);
             const REF: [&str; 7] = ["type", "source", "source-layer", "minzoom", "maxzoom", "filter", "layout"];
             if let Some(i) = symbol_layers.iter().position(|(_, r, _)| REF.iter().all(|k| r.get(*k) == raw.get(*k))) {
-                leader_of.insert(&layer.id, i);
+                leader_of.insert(layer.id(), i);
                 continue;
             }
             let tiled = self.tiled();
@@ -1458,10 +1629,16 @@ impl Renderer {
                 let tf = render::TileFeatures { tile: rt, mask: &no_mask, layer: l, buckets: Some(&tile_buckets) };
                 // The layout is camera-independent except for the world copy (in its tile) and the
                 // pixel ratio (icon scaling and the sprite); placement is redone each render.
-                let key = format!("{}\0{}\0{}\0{}", layer.layout_group, rt.wrap, t.pixel_ratio, tiled);
-                buckets.push(tf.bucket_keyed(&key, || builder.build(&tf)));
+                let key = render::BucketKey::Symbol {
+                    layout: layer.layout_group_index(),
+                    wrap: rt.wrap,
+                    pixel_ratio: t.pixel_ratio.to_bits(),
+                    tiled,
+                };
+                let prepared = labels.as_mut().and_then(|map| map.remove(&(index, rt)));
+                buckets.push(tf.bucket_keyed(key, || builder.build(&tf, prepared)));
             }
-            leader_of.insert(&layer.id, symbol_layers.len());
+            leader_of.insert(layer.id(), symbol_layers.len());
             symbol_layers.push((layer, raw, buckets));
         }
         let mut groups: Vec<&str> = Vec::new();
@@ -1470,7 +1647,7 @@ impl Renderer {
             .map(|(layer, raw, buckets)| {
                 let mut group = 0;
                 if !self.cross_source_collisions {
-                    let src = layer.source.as_deref().unwrap_or("");
+                    let src = layer.source().unwrap_or("");
                     group = groups.iter().position(|g| *g == src).unwrap_or_else(|| {
                         groups.push(src);
                         groups.len() - 1
@@ -1497,12 +1674,10 @@ impl Renderer {
         let cutoff =
             self.style.layers.iter().position(|l| self.layer_blend(l).in_shader()).unwrap_or(self.style.layers.len());
         let occlusion = self.style.layers.len() < u16::MAX as usize
-            && !self.style.layers.iter().zip(visible).any(|(l, v)| *v && l.ty == "heatmap")
-            && self.style.layers[..cutoff]
-                .iter()
-                .zip(visible)
-                .enumerate()
-                .any(|(i, (l, v))| *v && Some(i) > lowest && matches!(l.ty.as_str(), "background" | "fill"));
+            && !self.style.layers.iter().zip(visible).any(|(l, v)| *v && l.layer_type() == &LayerType::Heatmap)
+            && self.style.layers[..cutoff].iter().zip(visible).enumerate().any(|(i, (l, v))| {
+                *v && Some(i) > lowest && matches!(l.layer_type(), LayerType::Background | LayerType::Fill)
+            });
         if occlusion {
             target.occ = vec![0; target.w * target.h];
             target.cull = true;
@@ -1511,14 +1686,14 @@ impl Renderer {
                     continue;
                 }
                 target.layer = i as u16 + 1;
-                let raw = self.style.layer_json(&layer.id);
-                opaque_drawn[i] = match layer.ty.as_str() {
-                    "background" => render::draw_background(target, layer, ctx, raw, render::Pass::Opaque),
-                    "fill"
+                let raw = self.style.layer_json(layer);
+                opaque_drawn[i] = match layer.layer_type() {
+                    LayerType::Background => render::draw_background(target, layer, ctx, raw, render::Pass::Opaque),
+                    LayerType::Fill
                         if self.layer_opacity(layer).is_none_or(|o| o >= 1.0)
                             && self.layer_blend(layer) == render::raster::LayerBlend::Normal =>
                     {
-                        let Some(src) = layer.source.as_deref().and_then(|s| self.sources.get(s)) else { continue };
+                        let Some(src) = layer.source().and_then(|s| self.sources.get(s)) else { continue };
                         self.with_tiles(ctx, src, layer, (target.w, target.h, target.clip), |tiles| {
                             render::draw_fill(target, layer, ctx, tiles, raw, render::Pass::Opaque)
                         })
@@ -1620,12 +1795,13 @@ impl Renderer {
         w: usize,
         h: usize,
     ) {
-        let hillshade = (layer.ty == "hillshade").then(|| render::dem::HillshadeParams::new(layer, ctx));
-        let ramp = (layer.ty == "color-relief").then(|| render::dem::ColorRamp::new(layer, ctx));
+        let hillshade =
+            (layer.layer_type() == &LayerType::Hillshade).then(|| render::dem::HillshadeParams::new(layer, ctx));
+        let ramp = (layer.layer_type() == &LayerType::ColorRelief).then(|| render::dem::ColorRamp::new(layer, ctx));
         let resolved = self.resolve(src).0;
         let tiles: Vec<RenderTile> = resolved.iter().map(|r| r.0).collect();
         // The resolved tiles of a source are fixed for one render, so the source id keys them.
-        let dems = ctx.dem_tiles(layer.source.as_deref().unwrap_or_default(), || {
+        let dems = ctx.dem_tiles(layer.source().unwrap_or_default(), || {
             self.backfilled_dems(src, &resolved).into_iter().map(|d| d.map(render::dem::DemTile::new)).collect()
         });
         let mixed = tiles.iter().any(|t| t.canonical.z != tiles[0].canonical.z);
@@ -1699,6 +1875,46 @@ mod tests {
     }
 
     #[test]
+    fn labels_follow_the_view_until_their_bucket_is_built() {
+        let layer = serde_json::json!({
+            "id":"base", "source":"g", "type":"symbol", "filter":["==",["get","kind"],1],
+            "layout":{"text-field":["get","name"],"text-font":["Test Font"],"text-transform":"uppercase"}
+        });
+        let style = serde_json::json!({
+            "version":8, "glyphs":"/{fontstack}/{range}",
+            "sources":{"g":{"type":"geojson","data":{"type":"FeatureCollection","features":[
+                {"type":"Feature","properties":{"kind":0,"name":"あ"},"geometry":{"type":"Point","coordinates":[45,40]}},
+                {"type":"Feature","properties":{"kind":1,"name":"a"},"geometry":{"type":"Point","coordinates":[45,40]}}
+            ]}}},
+            "layers":[layer]
+        });
+        let view = View { center: [45., 40.], width: 128, height: 128, tiled: false, ..View::tile(2, 2, 1, 512) };
+        let mut r = Renderer::new(&style.to_string(), view).unwrap();
+        let requests = r.needs();
+        assert_eq!(requests, r.needs());
+        assert_eq!(requests, [Resource { url: "/Test Font/0-255".into() }]);
+        {
+            let plan = r.glyph_plan.borrow();
+            let plan = plan.as_ref().unwrap();
+            assert_eq!(plan.labels.len(), 1);
+            let labels = plan.labels.values().next().unwrap();
+            assert_eq!(labels.len(), 1);
+            assert_eq!(labels[0].text.as_ref().unwrap().sections[0].text, "A");
+            assert!(labels[0].f.geometry.is_empty());
+        }
+        // The response belongs to the old view. Only the glyphs can survive the switch.
+        r.set_view(View { center: [-45., 40.], ..view });
+        r.provide(&requests[0].url, None);
+        assert!(r.needs().is_empty());
+        assert!(r.glyph_plan.borrow().as_ref().unwrap().labels.is_empty());
+        r.set_view(view);
+        assert!(r.needs().is_empty());
+        assert_eq!(r.glyph_plan.borrow().as_ref().unwrap().labels.len(), 1);
+        r.render().unwrap();
+        assert!(r.glyph_plan.borrow().as_ref().unwrap().labels.is_empty());
+    }
+
+    #[test]
     fn glyph_ranges_are_requested_again_for_code_points_not_kept() {
         // A range file with glyphs "A" and "B" (1x1 px).
         let field = |n: u8, bytes: &[u8]| [&[n << 3 | 2, bytes.len() as u8][..], bytes].concat();
@@ -1733,6 +1949,56 @@ mod tests {
     }
 
     #[test]
+    fn vector_keys_cover_all_consumers_and_dynamic_lookups() {
+        let style = serde_json::json!({
+            "version":8, "sources":{"s":{"type":"vector","tiles":["/{z}/{x}/{y}"]}},
+            "layers":[
+                {"id":"low","type":"line","source":"s","source-layer":"roads","maxzoom":10,
+                 "filter":["==","class","main"],"paint":{"line-width":["get","width"]}},
+                {"id":"high","type":"symbol","source":"s","source-layer":"roads","minzoom":10,
+                 "layout":{"text-field":"{name}"}},
+                {"id":"dynamic","type":"circle","source":"s","source-layer":"places",
+                 "paint":{"circle-radius":["get",["string",["get","key"]]]}}
+            ]
+        });
+        let compiled = CompiledStyle::compile(&style.to_string()).unwrap();
+        let layers = &compiled.sources["s"].requirements;
+        assert_eq!(layers["roads"].keys, PropertyKeys::Known(["class", "width", "name"].map(String::from).into()));
+        assert_eq!(layers["places"].keys, PropertyKeys::All);
+    }
+
+    #[test]
+    fn overzoom_keeps_shared_layers_and_exports() {
+        let layers = |tile_size: u32, export: bool| {
+            let style = serde_json::json!({
+                "version":8, "sources":{"s":{"type":"vector","tiles":["/{z}/{x}/{y}"],"maxzoom":1,"tileSize":tile_size}},
+                "layers":[
+                    {"id":"low","type":"fill","source":"s","source-layer":"land","maxzoom":1.5},
+                    {"id":"3d","type":"fill-extrusion","source":"s","source-layer":"land"},
+                    {"id":"road","type":"line","source":"s","source-layer":"roads","maxzoom":1.5},
+                    {"id":"labels","type":"symbol","source":"s","source-layer":"roads","minzoom":1.5}
+                ]
+            });
+            let mut r = Renderer::new(&style.to_string(), View::tile(2, 1, 1, tile_size)).unwrap();
+            let src = r.sources.get_mut("s").unwrap();
+            src.all_layers = export;
+            let data = ["land", "roads"].map(|name| mvt::Layer { name: name.into(), extent: 4096, features: vec![] });
+            src.tiles.insert(TileId { z: 1, x: 0, y: 0 }, Some(TileData::Vector(Rc::new(data.into()))));
+            let slice = r
+                .tile_layers(&r.sources["s"])
+                .into_iter()
+                .find(|(rt, _, _)| rt.canonical == TileId { z: 2, x: 1, y: 1 })
+                .unwrap()
+                .1
+                .unwrap();
+            slice.iter().map(|l| l.name.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(layers(512, false), ["roads"]);
+        assert_eq!(layers(256, false), ["land", "roads"]);
+        assert_eq!(layers(512, true), ["land", "roads"]);
+    }
+
+    #[test]
     fn overzoom_slices_are_shared_but_sources_and_children_are_distinct() {
         let style = r#"{"version":8,"sources":{"a":{"type":"vector","tiles":["/a/{z}/{x}/{y}"],"maxzoom":1},"b":{"type":"vector","tiles":["/b/{z}/{x}/{y}"],"maxzoom":1}},"layers":[]}"#;
         let view = View { width: 1024, tiled: false, ..View::tile(2, 1, 1, 512) };
@@ -1747,7 +2013,7 @@ mod tests {
                     id: None,
                     ty: mvt::GeomType::Point,
                     properties: Default::default(),
-                    geometry: vec![vec![[x, 3072]]],
+                    geometry: mvt::Geometry::from_paths(vec![vec![[x, 3072]]]),
                 }],
             };
             renderer.sources.get_mut(id).unwrap().tiles.insert(parent, Some(TileData::Vector(Rc::new(vec![layer]))));
@@ -1763,10 +2029,10 @@ mod tests {
         };
         let a = layers("a", child);
         assert!(Rc::ptr_eq(&a, &layers("a", child)));
-        assert_eq!(a[0].features[0].geometry, vec![vec![[4096, 4096]]]);
+        assert_eq!(a[0].features[0].geometry.to_vec(), vec![vec![[4096, 4096]]]);
         let b = layers("b", child);
         assert!(!Rc::ptr_eq(&a, &b));
-        assert_eq!(b[0].features[0].geometry, vec![vec![[2048, 4096]]]);
+        assert_eq!(b[0].features[0].geometry.to_vec(), vec![vec![[2048, 4096]]]);
 
         // A sibling uses the same parent but needs its own clipping and coordinates.
         let sibling = layers("a", TileId { z: 2, x: 0, y: 1 });
@@ -1782,7 +2048,64 @@ mod tests {
             .unwrap()
             .1
             .unwrap();
-        assert_eq!(unsliced[0].features[0].geometry, vec![vec![[3072, 3072]]]);
+        assert_eq!(unsliced[0].features[0].geometry.to_vec(), vec![vec![[3072, 3072]]]);
+    }
+
+    #[test]
+    fn overzoom_evicts_children_without_refetching_their_parent() {
+        let style = r#"{"version":8,"sources":{"s":{"type":"vector","tiles":["/s/{z}/{x}/{y}"],"maxzoom":0}},"layers":[{"type":"line","id":"l","source":"s","source-layer":"lines","paint":{"line-width":32}}]}"#;
+        let bytes = mvt::encode(&[mvt::Layer {
+            name: "lines".into(),
+            extent: 4096,
+            features: vec![mvt::Feature {
+                id: None,
+                ty: mvt::GeomType::LineString,
+                properties: Default::default(),
+                geometry: mvt::Geometry::from_paths(vec![vec![[128, 512], [896, 512]]]),
+            }],
+        }]);
+        let view = |i: u32| View { pixel_ratio: 0.125, ..View::tile(2, i % 4, i / 4, 512) };
+        let mut renderer = Renderer::new(style, view(0)).unwrap();
+        for need in renderer.needs() {
+            renderer.provide(&need.url, Some(&bytes));
+        }
+        renderer.set_ticket(1);
+        let first = renderer.render().unwrap();
+        assert!(first.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+        for i in 1..16 {
+            renderer.set_view(view(i));
+            renderer.set_ticket(u64::from(i) + 1);
+            renderer.render_retaining(1).unwrap();
+        }
+        // Keep slices needed by overlapping renders until the oldest ticket advances.
+        let src = &renderer.sources["s"];
+        assert!(src.slice_last_used.borrow().len() > MAX_CACHED_TILES);
+        renderer.render().unwrap();
+        let src = &renderer.sources["s"];
+        assert_eq!(src.tiles.len(), 1);
+        assert!(src.vector_layers.borrow().len() <= MAX_CACHED_TILES);
+        assert!(src.buckets.borrow().len() <= MAX_CACHED_TILES);
+        assert!(!src.slice_last_used.borrow().keys().any(|(_, tile)| *tile == TileId { z: 2, x: 0, y: 0 }));
+        renderer.set_view(view(0));
+        assert!(renderer.needs().is_empty());
+        assert_eq!(renderer.render().unwrap(), first);
+
+        // A single new slice must also evict the oldest unpinned child.
+        let src = &renderer.sources["s"];
+        assert_eq!(src.slice_last_used.borrow().len(), MAX_CACHED_TILES);
+        assert!(src.vector_layers.borrow().len() <= MAX_CACHED_TILES);
+        assert!(src.buckets.borrow().len() <= MAX_CACHED_TILES);
+
+        renderer.trim_tiles(true);
+        let src = &renderer.sources["s"];
+        assert_eq!(src.tiles.len(), 1);
+        assert!(src.vector_layers.borrow().is_empty());
+        assert!(src.buckets.borrow().is_empty());
+        assert!(src.slice_last_used.borrow().is_empty());
+        assert_eq!(renderer.render().unwrap(), first);
+        renderer.trim_tiles(false);
+        assert!(renderer.sources["s"].tiles.is_empty());
+        assert!(!renderer.needs().is_empty());
     }
 
     #[test]
@@ -1874,8 +2197,8 @@ mod tests {
         let clustered = geojson_index(&data, &source).tile(0, 0, 0);
         assert_eq!(clustered.features.len(), 1);
         let props = &clustered.features[0].properties;
-        assert_eq!(props.get("point_count").and_then(expression::Value::as_f64), Some(2.0));
-        assert_eq!(props.get("total").and_then(expression::Value::as_f64), Some(8.0));
+        assert_eq!(props.get("point_count").and_then(|v| v.as_f64()), Some(2.0));
+        assert_eq!(props.get("total").and_then(|v| v.as_f64()), Some(8.0));
         // Source filtering also applies when clustering is disabled.
         source["cluster"] = J::Bool(false);
         let unclustered = geojson_index(&data, &source).tile(0, 0, 0);
@@ -1979,6 +2302,26 @@ mod tests {
     }
 
     #[test]
+    fn compiled_style_keeps_requests_and_export_selection_independent() {
+        let json = r#"{"version":8,"sources":{"v":{"type":"vector","url":"/v"}},
+            "layers":[{"id":"a","type":"line","source":"v","source-layer":"roads"}]}"#;
+        let style = CompiledStyle::compile(json).unwrap();
+        let view = View::tile(0, 0, 0, 128);
+        let mut a = Renderer::from_style(&style, view);
+        let mut b = Renderer::from_style(&style, view);
+        drop(style);
+        assert!(Rc::ptr_eq(&a.style, &b.style));
+        assert_eq!(a.needs()[0].url, "/v");
+        a.provide("/v", None);
+        a.set_export_source(Some("v")).unwrap();
+        assert!(a.sources["v"].all_layers);
+        assert!(!b.sources["v"].all_layers);
+        assert_eq!(b.needs()[0].url, "/v");
+        b.provide("/v", Some(br#"{"tiles":["/tiles/{z}/{x}/{y}"]}"#));
+        assert_eq!(b.needs()[0].url, "/tiles/0/0/0");
+    }
+
+    #[test]
     fn reused_renderer_matches_fresh_renders() {
         // Polygons and round-joined lines over the whole world, so that every tile has buckets.
         let mut features = Vec::new();
@@ -2016,13 +2359,14 @@ mod tests {
         views.push(View { pixel_ratio: 2.0, ..views[9] });
         // Another world copy of a cached tile.
         views.push(View { center: [views[9].center[0] + 360.0, views[9].center[1]], ..views[9] });
-        let mut shared = Renderer::new(&style, views[0]).unwrap();
+        let compiled = CompiledStyle::compile(&style).unwrap();
+        let mut shared = Renderer::from_style(&compiled, views[0]);
         let mut drawn = 0;
         for (i, &view) in views.iter().enumerate() {
             shared.set_view(view);
             let rgba = render(&mut shared);
             assert_eq!(rgba, render(&mut Renderer::new(&style, view).unwrap()), "view {i}");
-            let mut once = Renderer::new(&style, view).unwrap();
+            let mut once = Renderer::from_style(&compiled, view);
             once.set_keep_buckets(false);
             assert_eq!(rgba, render(&mut once), "view {i} without keeping buckets");
             drawn += rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0) as usize;
@@ -2187,8 +2531,12 @@ mod tests {
         let style = r#"{"version":8,"sprite":"/sprite","sources":{"v":{"type":"vector","tiles":["/{z}/{x}/{y}"],"maxzoom":1}},"layers":[{"id":"s","type":"symbol","source":"v","source-layer":"pts","layout":{"icon-image":"marker","icon-size":8}}]}"#;
         let png = encode_png(&[0, 0, 0, 255].repeat(64), 8, 8).unwrap();
         let points: Vec<Vec<[i32; 2]>> = (0..160).map(|i| vec![[(i * 37) % 4096, (i * 53 * 7) % 4096]]).collect();
-        let feature =
-            |geometry| mvt::Feature { id: None, ty: mvt::GeomType::Point, properties: Default::default(), geometry };
+        let feature = |geometry| mvt::Feature {
+            id: None,
+            ty: mvt::GeomType::Point,
+            properties: Default::default(),
+            geometry: mvt::Geometry::from_paths(geometry),
+        };
         let tile = mvt::encode(&[mvt::Layer {
             name: "pts".into(),
             extent: 4096,
@@ -2262,14 +2610,15 @@ mod tests {
             let mut r = Renderer::new(style, View { margin, ..view }).unwrap();
             assert!(r.needs().is_empty());
             let rgba = r.render().unwrap();
-            let buckets: Vec<(TileId, Vec<String>)> = r.sources["g"]
+            let draw_keys = [0, 1]
+                .map(|i| render::BucketKey::Geometry { layout: r.style.layers[i].layout_group_index(), crs: None });
+            let buckets: Vec<_> = r.sources["g"]
                 .buckets
                 .borrow()
                 .iter()
                 .map(|((_, canonical, _), b)| {
-                    let mut groups: Vec<String> = b.borrow().keys().cloned().collect();
-                    groups.sort();
-                    (*canonical, groups)
+                    let cache = b.borrow();
+                    (*canonical, draw_keys.map(|key| cache.contains_key(&key)))
                 })
                 .collect();
             (rgba, buckets)
@@ -2280,13 +2629,37 @@ mod tests {
         // The view's own tile; the others have pixels only in the margin.
         let inside = TileId { z: 2, x: 1, y: 1 };
         assert!(buckets.len() > 1, "the margin reads the neighboring tiles");
-        for (tile, groups) in buckets {
-            let filled = groups.iter().any(|g| g == "f" || g == "l");
-            assert_eq!(filled, tile == inside, "{tile:?}: {groups:?}");
-            if tile == inside {
-                assert!(groups.iter().any(|g| g == "f") && groups.iter().any(|g| g == "l"));
-            }
+        for (tile, present) in buckets {
+            assert_eq!(present, [tile == inside; 2], "{tile:?}");
         }
+    }
+
+    #[test]
+    fn projected_geometry_is_released_after_the_last_shared_layer() {
+        let style = r#"{"version":8,"sources":{"g":{"type":"geojson","data":{"type":"Polygon","coordinates":[[[-70,0],[60,15],[40,60],[-70,0]]]}}},"layers":[
+            {"id":"a","type":"fill","source":"g"},
+            {"id":"b","type":"fill","source":"g","paint":{"fill-opacity":0.5}},
+            {"id":"c","type":"line","source":"g"}
+        ]}"#;
+        let view = reproject::ProjectedView {
+            projjson: test_crs::geographic(),
+            bbox: [-180., -90., 180., 90.],
+            bearing: 0.,
+            width: 512,
+            height: 256,
+            pixel_ratio: 1.,
+            margin: 0,
+            tiled: false,
+        };
+        let mut r = Renderer::new(style, View::tile(0, 0, 0, 512)).unwrap();
+        r.set_projected_view(&view).unwrap();
+        assert!(r.needs().is_empty());
+        let count = |r: &Renderer| r.sources["g"].buckets.borrow().values().map(|b| b.borrow().len()).sum::<usize>();
+        let expected = r.render().unwrap();
+        assert!(count(&r) >= 2);
+        r.set_keep_buckets(false);
+        assert!(r.render().unwrap() == expected);
+        assert_eq!(count(&r), 0);
     }
 
     #[test]
@@ -2319,8 +2692,55 @@ mod tests {
     }
 
     #[test]
+    fn vector_selection_spans_zooms_and_export_reloads_omitted_attributes() {
+        use expression::{Properties, Value};
+        let style = r#"{"version":8,"sources":{"s":{"type":"vector","tiles":["/s/{z}/{x}/{y}"],
+            "promoteId":{"p":"fid"}}},"layers":[
+            {"id":"low","source":"s","source-layer":"p","type":"circle","filter":["has","low"]},
+            {"id":"high","source":"s","source-layer":"p","type":"symbol","minzoom":12,"layout":{"icon-image":"{high}"}},
+            {"id":"dynamic","source":"s","source-layer":"d","type":"circle","filter":["has",["to-string",["get","low"]]]}
+        ]}"#;
+        let mut r = Renderer::new(style, View::tile(0, 0, 0, 512)).unwrap();
+        let layer = |name: &str| mvt::Layer {
+            name: name.into(),
+            extent: 4096,
+            features: vec![mvt::Feature {
+                ty: mvt::GeomType::Point,
+                id: None,
+                geometry: mvt::Geometry::Point([100, 200]),
+                properties: Properties::Object(std::sync::Arc::new(
+                    ["unused", "low", "high", "fid", geojson::CLIP_START, geojson::CLIP_END]
+                        .into_iter()
+                        .map(|k| (k.into(), Value::from(k)))
+                        .collect(),
+                )),
+            }],
+        };
+        let bytes = mvt::encode(&[layer("p"), layer("d"), layer("other")]);
+        for export in [false, true] {
+            if export {
+                r.set_export_source(Some("s")).unwrap();
+            }
+            let needs = r.needs();
+            assert!(!needs.is_empty());
+            for need in needs {
+                r.provide(&need.url, Some(&bytes));
+            }
+            let tiles = r.tile_layers(&r.sources["s"]);
+            let (_, Some(layers), _) = &tiles[0] else { panic!() };
+            assert_eq!(layers.len(), if export { 3 } else { 2 });
+            for layer in layers.iter() {
+                let props = &layer.features[0].properties;
+                assert_eq!(props.get("unused").is_some(), export || layer.name != "p");
+                for k in ["low", "high", "fid", geojson::CLIP_START, geojson::CLIP_END] {
+                    assert!(matches!(props.get(k), Some(expression::PropertyRef::String(s)) if s.as_str() == k));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn exports_sources_as_projected_vector_tiles() {
-        use expression::Value;
         // Longlat 0°–10° on 4096 units: (x°, y°) is at (409.6 x, 409.6 (10 - y)).
         let view = reproject::ProjectedView {
             projjson: test_crs::geographic(),
@@ -2349,8 +2769,8 @@ mod tests {
         let layers = mvt::decode(&r.export_tile(0).unwrap(), |_| true).unwrap();
         assert_eq!(layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["g"]);
         let f = &layers[0].features[0];
-        assert!(matches!(f.properties.get("k"), Some(Value::String(s)) if &**s == "square"));
-        let ring = &f.geometry[0];
+        assert!(matches!(f.properties.get("k").and_then(|v| v.as_str()), Some("square")));
+        let ring = f.geometry.iter().next().unwrap();
         for (lng, lat) in [(2.0, 2.0), (8.0, 2.0), (8.0, 8.0), (2.0, 8.0)] {
             assert!(ring.iter().any(|&p| near(p, lng, lat)), "corner ({lng}, {lat}) in {ring:?}");
         }
@@ -2369,7 +2789,12 @@ mod tests {
                     ((tile::mercator_y(lat) * z - y) * 4096.0).round() as i32,
                 ]
             };
-            let feature = |ty, geometry| mvt::Feature { id: None, ty, properties: Default::default(), geometry };
+            let feature = |ty, geometry| mvt::Feature {
+                id: None,
+                ty,
+                properties: Default::default(),
+                geometry: mvt::Geometry::from_paths(geometry),
+            };
             let layer = |name: &str, f| mvt::Layer { name: name.into(), extent: 4096, features: vec![f] };
             // A square across 0°, a tile boundary at every zoom: each tile has its part, with a buffer,
             // and an id of its own (like OpenMapTiles' oceans).
@@ -2387,7 +2812,7 @@ mod tests {
                 layer(
                     "polygon",
                     mvt::Feature {
-                        id: Some(expression::Value::Number(zxy[1] as f64)),
+                        id: Some(mvt::FeatureId::Number(zxy[1] as f64)),
                         ..feature(mvt::GeomType::Polygon, square)
                     },
                 ),
@@ -2407,9 +2832,9 @@ mod tests {
         // The square's parts are merged back: one ring, no edge along the tile boundary, and the
         // orientation of an MVT outer ring (positive area in y-down coordinates).
         let polygon = &get("polygon").features;
-        assert_eq!((polygon.len(), polygon[0].geometry.len()), (1, 1), "{polygon:?}");
+        assert_eq!((polygon.len(), polygon[0].geometry.iter().len()), (1, 1), "{polygon:?}");
         assert!(polygon[0].id.is_none(), "the pieces' ids differ");
-        let ring = &polygon[0].geometry[0];
+        let ring = polygon[0].geometry.iter().next().unwrap();
         assert!(!ring.windows(2).any(|w| w[0][0] == 0 && w[1][0] == 0), "{ring:?}");
         assert!(ring.iter().any(|&p| near(p, 3.0, 8.0)) && ring.iter().any(|&p| near(p, 3.0, 2.0)));
         let area: i64 =
@@ -2514,7 +2939,7 @@ mod tests {
             renderer.set_export_source(Some(source)).unwrap();
             assert!(renderer.needs().is_empty());
             let layers = mvt::decode(&renderer.export_tile(0).unwrap(), |_| true).unwrap();
-            layers.into_iter().flat_map(|l| l.features).flat_map(|f| f.geometry).collect::<Vec<_>>()
+            layers.into_iter().flat_map(|l| l.features).flat_map(|f| f.geometry.to_vec()).collect::<Vec<_>>()
         };
         let dist = |p: [i32; 2]| ((p[0] as f64 - 2048.0).powi(2) + (p[1] as f64 - 2048.0).powi(2)).sqrt();
         let area = |ring: &[[i32; 2]]| {
@@ -2571,7 +2996,7 @@ mod tests {
         renderer.set_export_source(Some("world")).unwrap();
         assert!(renderer.needs().is_empty());
         let layers = mvt::decode(&renderer.export_tile(0).unwrap(), |_| true).unwrap();
-        let rings: Vec<_> = layers.into_iter().flat_map(|l| l.features).flat_map(|f| f.geometry).collect();
+        let rings: Vec<_> = layers.into_iter().flat_map(|l| l.features).flat_map(|f| f.geometry.to_vec()).collect();
         let dist = |p: &[i32; 2]| ((p[0] as f64 - 2048.0).powi(2) + (p[1] as f64 - 2048.0).powi(2)).sqrt();
         let area = |ring: &[[i32; 2]]| {
             ring.windows(2).map(|w| w[0][0] as f64 * w[1][1] as f64 - w[1][0] as f64 * w[0][1] as f64).sum::<f64>()

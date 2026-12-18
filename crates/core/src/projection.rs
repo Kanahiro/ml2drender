@@ -58,7 +58,7 @@ impl Projection {
     /// PROJJSON of a geographic or projected CRS (or of a bound or compound CRS of one, its datum
     /// shift and vertical part ignored).
     pub fn parse(projjson: &str) -> Result<Projection, Error> {
-        let json: J = serde_json::from_str(projjson).map_err(|e| unsupported(format!("PROJJSON: {e}")))?;
+        let json: J = projjson.parse().map_err(|e: serde_json::Error| unsupported(format!("PROJJSON: {e}")))?;
         Projection::from_proj_string(&proj_string(&json)?)
     }
 
@@ -233,6 +233,11 @@ impl Projection {
             Method::Wintri(m) => m.forward(lam, phi),
             Method::Mill(m) => m.forward(lam, phi),
         })
+    }
+
+    /// Width in degrees of the latitude bands whose polynomial fits may disagree at their joins.
+    pub(crate) fn latitude_band_width(&self) -> Option<f64> {
+        matches!(self.method, Method::Robin(_)).then_some(5.0)
     }
 
     /// The center of the longitudes the projection maps (its antimeridian is 180° away), or
