@@ -293,7 +293,7 @@ const tsc = join(root, 'packages/ml2drender/node_modules/.bin/tsc');
 const loaded = await Promise.all(variants.map(async (v) => {
   if (!v.wasm) return {...v, api: (await import(pathToFileURL(join(v.dir, 'packages/ml2drender/src/index.ts')).href)) as Api, module: undefined};
   const out = mkdtempSync(join(tmpdir(), 'ml2drender-bench-'));
-  execFileSync(tsc, ['--noCheck', '--skipLibCheck', '--target', 'es2024', '--module', 'esnext', '--outDir', out, join(v.dir, 'packages/ml2drender/src/index.ts')]);
+  execFileSync(tsc, ['--noCheck', '--skipLibCheck', '--rewriteRelativeImportExtensions', '--target', 'es2024', '--module', 'esnext', '--outDir', out, join(v.dir, 'packages/ml2drender/src/index.ts')]);
   const api: Api = await import(pathToFileURL(join(out, 'index.js')).href);
   return {...v, api, module: await WebAssembly.compile(readFileSync(v.wasm))};
 }));
