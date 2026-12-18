@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-foldhash = "0.2"
 ml2drender-style = { package = "ml-style-vm", git = "https://github.com/MIERUNE/ml-style-vm.git", rev = "1cea486f904ba02d7304ee1ee718adfedf7b8208" }
 serde_json.workspace = true
 indexmap = "2"

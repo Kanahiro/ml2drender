@@ -378,7 +378,6 @@ dependencies = [
  "earcut",
  "fearless_simd",
  "flatgeom",
- "foldhash",
  "geographiclib-rs",
  "i_overlay",
  "image-webp",
