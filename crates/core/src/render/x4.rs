@@ -21,9 +21,9 @@ pub struct K {
     one: v128,
     f255: v128,
     half: v128,
-    sign: v128,
     lanes: v128,
     channel: [v128; 4],
+    one_i: v128,
 }
 
 impl K {
@@ -34,7 +34,8 @@ impl K {
             u8x16(k, 255, 255, 255, k + 4, 255, 255, 255, k + 8, 255, 255, 255, k + 12, 255, 255, 255)
         });
         let lanes = u32x4(0, 1, 2, std::hint::black_box(3));
-        K { zero: f(0.0), one: f(1.0), f255: f(255.0), half: f(0.5), sign: f(-0.0), lanes, channel }
+        let one_i = i32x4_splat(std::hint::black_box(1));
+        K { zero: f(0.0), one: f(1.0), f255: f(255.0), half: f(0.5), lanes, channel, one_i }
     }
 }
 
@@ -72,7 +73,7 @@ pub fn triangle<const N: usize>(
             if let Some(m) = mask {
                 keep = v128_and(
                     keep,
-                    match m.rect_run(y, x, x + 4) {
+                    match m.clip_run(y, x, x + 4) {
                         Some(r) => v128_and(
                             u32x4_ge(k.lanes, u32x4_splat((r.start - x) as u32)),
                             u32x4_lt(k.lanes, u32x4_splat((r.end - x) as u32)),
@@ -98,7 +99,7 @@ pub fn triangle<const N: usize>(
                 let draw = v128_and(s.draw, keep);
                 match s.uniform {
                     Some(px) if u32x4_all_true(draw) => t.px[i..i + 4].fill(px),
-                    _ if v128_any_true(draw) => blend(t, i, &s.c, draw, &k),
+                    _ if v128_any_true(draw) => blend(t, i, s.c, draw),
                     _ => {}
                 }
             }
@@ -119,39 +120,13 @@ pub fn triangle<const N: usize>(
 
 /// `Target::blend` of the four pixels from `i` where `draw` is set (`raster::blend_pixel`'s
 /// operations, with the lanes holding pixels instead of channels).
-fn blend(t: &mut Target, i: usize, c: &[v128; 4], draw: v128, k: &K) {
-    let px = &mut t.px[i..i + 4];
-    // SAFETY: four RGBA8 pixels are 16 bytes; WASM loads and stores need no alignment.
-    let d = unsafe { v128_load(px.as_ptr() as *const v128) };
-    let (zero, one, f255) = (k.zero, k.one, k.f255);
-    // `1 - c[3].clamp(0, 1)` and the alpha-1 shortcut, per pixel.
-    let inv = f32x4_sub(one, clamp01(c[3], k));
-    let opaque = f32x4_ge(c[3], one);
-    // Drawn lanes all of alpha 1: the destination term is 0 in all of them.
-    let all_opaque = u32x4_all_true(v128_or(opaque, v128_not(draw)));
-    let mut out = zero;
-    for (j, ck) in c.iter().enumerate() {
-        let src = f32x4_min(f32x4_max(*ck, zero), one);
-        let x = if all_opaque {
-            f32x4_mul(src, f255)
-        } else {
-            let channel = u8x16_swizzle(d, k.channel[j]);
-            let dst = f32x4_convert_u32x4(channel);
-            v128_bitselect(
-                f32x4_mul(src, f255),
-                f32x4_mul(f32x4_add(src, f32x4_mul(f32x4_div(dst, f255), inv)), f255),
-                opaque,
-            )
-        };
-        let tr = f32x4_trunc(x);
-        let up = f32x4_ge(f32x4_abs(f32x4_sub(x, tr)), k.half);
-        let r = f32x4_add(tr, v128_and(up, v128_bitselect(x, one, k.sign)));
-        let v = i32x4_trunc_sat_f32x4(f32x4_min(f32x4_max(r, zero), f255));
-        out = v128_or(out, i32x4_shl(v, 8 * j as u32));
-    }
-    let out = v128_bitselect(out, d, draw);
-    // SAFETY: as above.
-    unsafe { v128_store(px.as_mut_ptr() as *mut v128, out) };
+fn blend(t: &mut Target, i: usize, c: [v128; 4], draw: v128) {
+    use fearless_simd::{SimdInto, WasmSimd128};
+
+    let simd = WasmSimd128::assume_supported();
+    let pixels = (&mut t.px[i..i + 4]).try_into().unwrap();
+    let color = c.map(|v| super::simd::clamp01(simd, v.simd_into(simd)));
+    super::simd::blend(simd, pixels, color, draw.simd_into(simd));
 }
 
 /// `f32::clamp(x, 0, 1)` per lane (NaN stays NaN, -0 stays -0).
@@ -295,8 +270,19 @@ impl Line {
 
     #[inline]
     pub fn shade(&self, v: &[v128; 2], k: &K) -> Shaded {
-        let d = f32x4_mul(f32x4_sqrt(f32x4_add(f32x4_mul(v[0], v[0]), f32x4_mul(v[1], v[1]))), self.outset);
-        let alpha = clamp01(f32x4_div(min(f32x4_sub(d, self.inset), f32x4_sub(self.outset, d)), self.blur2), k);
+        use super::simd::line_alpha;
+        use fearless_simd::{SimdInto, WasmSimd128};
+        let simd = WasmSimd128::assume_supported();
+        let alpha = clamp01(
+            line_alpha(
+                v.map(|v| v.simd_into(simd)),
+                self.outset.simd_into(simd),
+                self.inset.simd_into(simd),
+                self.blur2.simd_into(simd),
+            )
+            .into(),
+            k,
+        );
         let uniform = self.uniform.filter(|_| u32x4_all_true(f32x4_eq(alpha, self.one)));
         Shaded { draw: u32x4_splat(u32::MAX), c: self.c.map(|c| f32x4_mul(c, alpha)), uniform }
     }
@@ -306,6 +292,58 @@ impl Line {
 #[inline]
 pub fn lanes(v: v128) -> [f32; 4] {
     [f32x4_extract_lane::<0>(v), f32x4_extract_lane::<1>(v), f32x4_extract_lane::<2>(v), f32x4_extract_lane::<3>(v)]
+}
+
+/// `Texture::sample` at one level (texels, width, height, filter: `Texture::level`) of four points
+/// (lanes), channels as vectors: per lane the operations of the scalar path in its order.
+#[inline]
+pub fn sample(level: (&crate::image::Level, crate::image::Filter), u: v128, v: v128, k: &K) -> [v128; 4] {
+    let (l, filter) = level;
+    let (px, w, h) = (&l.px, l.w, l.h);
+    let (wf, hf) = (f32x4_splat(w as f32), f32x4_splat(h as f32));
+    let (tx, ty) = (f32x4_mul(u, wf), f32x4_mul(v, hf));
+    // floor(t) as i64, clamped: clamping the float to [-1, size] first keeps both the texel and
+    // its +1 neighbor where the i64 clamp puts them (NaN converts to 0 either way).
+    let int = |t: v128, size: v128| i32x4_trunc_sat_f32x4(f32x4_pmin(f32x4_pmax(t, f32x4_splat(-1.0)), size));
+    let (wmax, hmax) = (i32x4_splat(w as i32 - 1), i32x4_splat(h as i32 - 1));
+    let cl = |i: v128, max: v128| i32x4_max(i32x4_min(i, max), k.zero);
+    // One texel per lane.
+    let gather = |xi: v128, yi: v128| {
+        let idx = i32x4_add(i32x4_mul(cl(yi, hmax), i32x4_splat(w as i32)), cl(xi, wmax));
+        let at = |i: u32| u32::from_ne_bytes(px[i as usize]);
+        u32x4(
+            at(u32x4_extract_lane::<0>(idx)),
+            at(u32x4_extract_lane::<1>(idx)),
+            at(u32x4_extract_lane::<2>(idx)),
+            at(u32x4_extract_lane::<3>(idx)),
+        )
+    };
+    // `c as f32 / 255.0` per channel.
+    let channels = |g: v128| -> [v128; 4] {
+        std::array::from_fn(|c| f32x4_div(f32x4_convert_u32x4(u8x16_swizzle(g, k.channel[c])), k.f255))
+    };
+    match filter {
+        crate::image::Filter::Nearest => channels(gather(int(f32x4_floor(tx), wf), int(f32x4_floor(ty), hf))),
+        crate::image::Filter::Linear => {
+            let (x, y) = (f32x4_sub(tx, k.half), f32x4_sub(ty, k.half));
+            let (x0, y0) = (f32x4_floor(x), f32x4_floor(y));
+            let (fx, fy) = (f32x4_sub(x, x0), f32x4_sub(y, y0));
+            let (xi, yi) = (int(x0, wf), int(y0, hf));
+            let (xj, yj) = (i32x4_add(xi, k.one_i), i32x4_add(yi, k.one_i));
+            let (t00, t10, t01, t11) = (
+                channels(gather(xi, yi)),
+                channels(gather(xj, yi)),
+                channels(gather(xi, yj)),
+                channels(gather(xj, yj)),
+            );
+            let (gx, gy) = (f32x4_sub(k.one, fx), f32x4_sub(k.one, fy));
+            std::array::from_fn(|c| {
+                let top = f32x4_add(f32x4_mul(t00[c], gx), f32x4_mul(t10[c], fx));
+                let bottom = f32x4_add(f32x4_mul(t01[c], gx), f32x4_mul(t11[c], fx));
+                f32x4_add(f32x4_mul(top, gy), f32x4_mul(bottom, fy))
+            })
+        }
+    }
 }
 
 /// A constant color, drawn wherever the triangle covers.

@@ -4,7 +4,7 @@
 use crate::expression::{Object, Properties, Value};
 use crate::mvt::{Feature, GeomType, Layer};
 use serde_json::Value as J;
-use std::rc::Rc;
+use std::sync::Arc;
 
 pub const EXTENT: f64 = 8192.0;
 pub const CLIP_START: &str = "geojsonvt_clip_start";
@@ -33,7 +33,7 @@ enum Geom {
 struct GFeature {
     id: Option<Value>,
     geom: Geom,
-    props: Rc<Object>,
+    props: Arc<Object>,
     min_x: f64,
     max_x: f64,
     min_y: f64,
@@ -218,7 +218,7 @@ impl GeoJsonIndex {
         let tp = |p: &[f64; 3]| -> [i32; 2] {
             [(EXTENT * (p[0] * z2 - x as f64)).round() as i32, (EXTENT * (p[1] * z2 - y as f64)).round() as i32]
         };
-        let add_line = |out: &mut Vec<Vec<[i32; 2]>>, s: &Slice, is_polygon: bool, is_outer: bool| {
+        let add_line = |out: &mut crate::mvt::PathBuilder, s: &Slice, is_polygon: bool, is_outer: bool| {
             if tolerance > 0.0 && s.size < if is_polygon { sq } else { tolerance } {
                 return;
             }
@@ -226,16 +226,17 @@ impl GeoJsonIndex {
             if is_polygon {
                 rewind(&mut ring, is_outer);
             }
-            out.push(ring.iter().map(tp).collect());
+            out.push(ring.iter().map(tp));
         };
         let mut features = Vec::new();
         for f in &clipped {
             let (ty, geometry) = match &f.geom {
-                Geom::Points(p) => (GeomType::Point, p.iter().map(|p| vec![tp(p)]).collect::<Vec<_>>()),
+                Geom::Points(p) => (GeomType::Point, p.iter().map(|p| [tp(p)]).collect()),
                 Geom::Lines(lines) if self.options.line_metrics => {
                     for l in lines {
-                        let mut g = Vec::new();
+                        let mut g = crate::mvt::PathBuilder::default();
                         add_line(&mut g, l, false, false);
+                        let g = g.finish();
                         if g.is_empty() {
                             continue;
                         }
@@ -243,35 +244,40 @@ impl GeoJsonIndex {
                         props.insert(CLIP_START.into(), Value::Number(l.start / l.size));
                         props.insert(CLIP_END.into(), Value::Number(l.end / l.size));
                         features.push(Feature {
-                            id: f.id.clone(),
+                            id: f.id.clone().map(Into::into),
                             ty: GeomType::LineString,
-                            properties: Properties::Object(Rc::new(props)),
-                            geometry: g,
+                            properties: Properties::Object(Arc::new(props)),
+                            geometry: crate::mvt::Geometry::Ready(g),
                         });
                     }
                     continue;
                 }
                 Geom::Lines(lines) => {
-                    let mut g = Vec::new();
+                    let mut g = crate::mvt::PathBuilder::default();
                     for l in lines {
                         add_line(&mut g, l, false, false);
                     }
-                    (GeomType::LineString, g)
+                    (GeomType::LineString, g.finish())
                 }
                 Geom::Polygons(polys) => {
-                    let mut g = Vec::new();
+                    let mut g = crate::mvt::PathBuilder::default();
                     for poly in polys {
                         for (i, r) in poly.iter().enumerate() {
                             add_line(&mut g, r, true, i == 0);
                         }
                     }
-                    (GeomType::Polygon, g)
+                    (GeomType::Polygon, g.finish())
                 }
             };
             if geometry.is_empty() {
                 continue;
             }
-            features.push(Feature { id: f.id.clone(), ty, properties: Properties::Object(f.props.clone()), geometry });
+            features.push(Feature {
+                id: f.id.clone().map(Into::into),
+                ty,
+                properties: Properties::Object(f.props.clone()),
+                geometry: crate::mvt::Geometry::Ready(geometry),
+            });
         }
         Layer { name: String::new(), extent: EXTENT as u32, features }
     }
@@ -342,7 +348,7 @@ fn convert_feature(out: &mut Vec<GFeature>, f: &J, index: usize, sq_tolerance: f
     out.push(with_bbox(id, geom, props));
 }
 
-fn with_bbox(id: Option<Value>, geom: Geom, props: Rc<Object>) -> GFeature {
+fn with_bbox(id: Option<Value>, geom: Geom, props: Arc<Object>) -> GFeature {
     let (mut min_x, mut max_x, mut min_y, mut max_y) =
         (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
     let mut upd = |p: &[f64; 3]| {

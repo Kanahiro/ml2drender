@@ -9,7 +9,8 @@ use crate::expression::Value;
 use crate::image::Filter;
 use crate::render::raster::{self, Rgba, Target};
 use crate::render::{Ctx, EXTENT, color, num};
-use crate::style::Layer;
+use crate::style::{Layer, PropValue};
+use std::borrow::Cow;
 use std::rc::Rc;
 
 type P = [f64; 2];
@@ -94,8 +95,8 @@ fn draw_pass(
         .iter()
         .any(|k| raw["layout"].get(*k).is_some_and(|v| !v.is_null()));
     // Layer-level layout values are evaluated at the map zoom (bucket values at the tile zoom).
-    let lay_now = |n: &str| layer.layout(n).eval(t.zoom, None, None, ctx.global_state);
-    let keep_upright = lay_now(&format!("{prefix}-keep-upright")).truthy();
+    let lay_now = |n: &str| layer.layout(n).evaluate(&crate::expression::EvalContext::at_zoom(t.zoom));
+    let keep_upright = lay_now(&format!("{prefix}-keep-upright")).is_truthy();
     let has_sort_key = !layer.layout("symbol-sort-key").is_constant();
     let mut sort_by_key = false;
     // Screen angle of the tile x axis (`u_rotate_symbol` / rotate-with-map label planes).
@@ -263,10 +264,11 @@ fn draw_pass(
         items.sort_by(|a, b| a.sort_key.partial_cmp(&b.sort_key).unwrap_or(std::cmp::Ordering::Equal));
     }
 
-    let halo_width_prop = layer.paint(&format!("{prefix}-halo-width"));
-    let halo_const = halo_width_prop
-        .is_feature_constant()
-        .then(|| num(&ctx.paint(layer, &format!("{prefix}-halo-width"), None, &buckets[0].tile)));
+    if items.is_empty() {
+        return;
+    }
+    let pass = PassPaint::new(layer, prefix, ctx, &buckets[0]);
+    let halo_const = pass.fixed[3].as_ref().map(num);
     let letter_spacing = if layer.layout("text-letter-spacing").is_feature_constant() {
         num(&lay_now("text-letter-spacing"))
     } else {
@@ -316,7 +318,7 @@ fn draw_pass(
                 let sym = &symbols[item.symbol];
                 draw_symbol(
                     target,
-                    layer,
+                    &pass,
                     ctx,
                     bucket,
                     sym,
@@ -344,30 +346,49 @@ fn rotate(v: P, a: f64) -> P {
     [v[0] * c - v[1] * s, v[0] * s + v[1] * c]
 }
 
+/// Color, halo color, opacity, halo width and halo blur for one icon or text pass.
+/// All buckets use the same display zoom. Keep feature-dependent values local
+/// to each symbol and apply formatted text overrides per section.
+struct PassPaint<'a> {
+    props: [&'a PropValue; 5],
+    fixed: [Option<Value>; 5],
+}
+
+impl<'a> PassPaint<'a> {
+    fn new(layer: &'a Layer, prefix: &str, ctx: &Ctx, bucket: &SymbolBucket) -> Self {
+        let props = ["color", "halo-color", "opacity", "halo-width", "halo-blur"]
+            .map(|name| layer.paint(&format!("{prefix}-{name}")));
+        let fixed = props.map(|p| p.is_feature_constant().then(|| ctx.eval(p, None, &bucket.tile, ctx.transform.zoom)));
+        Self { props, fixed }
+    }
+}
+
 fn paint_for(
-    layer: &Layer,
+    pass: &PassPaint,
     ctx: &Ctx,
     bucket: &SymbolBucket,
     sym: &PlacedSymbol,
     section: usize,
     is_text: bool,
 ) -> Paint {
-    let prefix = if is_text { "text" } else { "icon" };
     let feature = &bucket.features[sym.feature];
-    let p = |n: &str| ctx.paint(layer, &format!("{prefix}-{n}"), Some(&feature.f), &bucket.tile);
-    let mut fill = p("color");
+    let p = |i: usize| match &pass.fixed[i] {
+        Some(v) => Cow::Borrowed(v),
+        None => Cow::Owned(ctx.eval(pass.props[i], Some(&feature.f), &bucket.tile, ctx.transform.zoom)),
+    };
+    let mut fill = p(0);
     if is_text {
         let override_color = feature.text.as_ref().and_then(|t| t.sections.get(section)).and_then(|s| s.text_color);
         if let Some(c) = override_color {
-            fill = Value::Color(c);
+            fill = Cow::Owned(Value::Color(c));
         }
     }
     Paint {
         fill: color(&fill, 1.0),
-        halo: color(&p("halo-color"), 1.0),
-        opacity: num(&p("opacity")) as f32,
-        halo_width: num(&p("halo-width")) as f32,
-        halo_blur: num(&p("halo-blur")) as f32,
+        halo: color(&p(1), 1.0),
+        opacity: num(&p(2)) as f32,
+        halo_width: num(&p(3)) as f32,
+        halo_blur: num(&p(4)) as f32,
     }
 }
 
@@ -408,7 +429,7 @@ fn sample(tex: &Tex, tx: f32, ty: f32, filter: Filter) -> Rgba {
 #[allow(clippy::too_many_arguments)]
 fn draw_symbol(
     target: &mut Target,
-    layer: &Layer,
+    pass: &PassPaint,
     ctx: &Ctx,
     bucket: &SymbolBucket,
     sym: &PlacedSymbol,
@@ -426,7 +447,7 @@ fn draw_symbol(
     for (qi, q) in sym.quads.iter().enumerate() {
         let Some(&(pos, glyph_angle)) = positions.get(qi) else { continue };
         if paint_cache.as_ref().is_none_or(|c| c.0 != q.section) {
-            paint_cache = Some((q.section, paint_for(layer, ctx, bucket, sym, q.section, m.is_text)));
+            paint_cache = Some((q.section, paint_for(pass, ctx, bucket, sym, q.section, m.is_text)));
         }
         let paint = &paint_cache.as_ref().unwrap().1;
         let total_opacity = paint.opacity;
@@ -547,5 +568,5 @@ fn draw_symbol(
 }
 
 fn js_round32(v: f64) -> f64 {
-    crate::expression::value::js_round(v)
+    crate::expression::js::round(v)
 }

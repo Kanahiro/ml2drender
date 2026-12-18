@@ -3,6 +3,7 @@
 //! blending into an 8-bit framebuffer. Anti-aliasing comes from the emulated shaders,
 //! exactly as in MapLibre (which renders without MSAA).
 
+use std::ops::Range;
 use std::rc::Rc;
 
 /// Premultiplied RGBA8 framebuffer, row-major, top row first.
@@ -92,26 +93,60 @@ impl Target {
         }
     }
 
+    /// Store a solid opaque color during the translucent pass. Respect
+    /// occlusion without marking the pixels as occluders themselves.
+    pub fn replace_run(&mut self, range: std::ops::Range<usize>, px: [u8; 4]) {
+        let pixels = &mut self.px[range.clone()];
+        if self.cull {
+            for (dst, &depth) in pixels.iter_mut().zip(&self.occ[range]) {
+                if depth <= self.layer {
+                    *dst = px;
+                }
+            }
+        } else {
+            pixels.fill(px);
+        }
+    }
+
     /// `cover_pixel` of every pixel in `range`.
     pub fn cover_run(&mut self, range: std::ops::Range<usize>, px: [u8; 4]) {
         let layer = self.layer;
         let pixels = &mut self.px[range.clone()];
-        match (self.cull, self.occ.is_empty()) {
-            (false, true) => pixels.fill(px),
-            (cull, false) => {
-                for (p, o) in pixels.iter_mut().zip(&mut self.occ[range.clone()]) {
-                    if !cull || *o <= layer {
-                        *p = px;
-                        *o = layer;
-                    }
+        if !self.cull {
+            pixels.fill(px);
+            if !self.occ.is_empty() {
+                self.occ[range.clone()].fill(layer);
+            }
+            if !self.opaque.is_empty() {
+                self.opaque[range].fill(true);
+            }
+            return;
+        }
+
+        let depth = &mut self.occ[range.clone()];
+        cfg_select! {
+            any(
+                all(target_arch = "wasm32", target_feature = "simd128"),
+                target_arch = "x86_64",
+                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
+            ) => {
+                if pixels.len() >= 8 && self.opaque.is_empty() {
+                    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
+                        super::simd::cover_run(simd, pixels, depth, layer, px));
+                    return;
                 }
             }
-            (true, true) => unreachable!("culling reads occ"),
+            _ => {}
+        }
+        for (p, o) in pixels.iter_mut().zip(depth) {
+            if *o <= layer {
+                *p = px;
+                *o = layer;
+            }
         }
         if !self.opaque.is_empty() {
-            let covered = |i: usize| !self.cull || self.occ[i] == layer;
-            for i in range.clone() {
-                if covered(i) {
+            for (i, depth) in range.clone().zip(&self.occ[range]) {
+                if *depth == layer {
                     self.opaque[i] = true;
                 }
             }
@@ -127,15 +162,16 @@ impl Target {
     /// Non-premultiplied RGBA like the render-test harness produces from `readPixels`:
     /// each channel divided by alpha and truncated into a `Uint8Array`.
     pub fn into_unpremultiplied(mut self) -> Vec<u8> {
-        for p in &mut self.px {
-            // Dividing by an alpha of 1 (or skipping 0) leaves the channels as they are.
-            if p[3] == 255 || p[3] == 0 {
-                continue;
+        cfg_select! {
+            any(
+                all(target_arch = "wasm32", target_feature = "simd128"),
+                target_arch = "x86_64",
+                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
+            ) => {
+                fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
+                    super::simd::unpremultiply(simd, &mut self.px));
             }
-            let a = p[3] as f64 / 255.0;
-            for k in 0..3 {
-                p[k] = if a == 0.0 { p[k] } else { ((p[k] as f64 / a) as u32 & 0xff) as u8 };
-            }
+            _ => unpremultiply(&mut self.px),
         }
         // A pixel array and its flattened bytes have the same layout. Reuse the framebuffer
         // allocation for the returned image instead of holding both full-size buffers.
@@ -143,43 +179,40 @@ impl Target {
     }
 }
 
+pub(super) fn unpremultiply(pixels: &mut [[u8; 4]]) {
+    for p in pixels {
+        if p[3] == 255 || p[3] == 0 {
+            continue;
+        }
+        let a = p[3] as f64 / 255.0;
+        for c in &mut p[..3] {
+            *c = (*c as f64 / a) as u32 as u8;
+        }
+    }
+}
+
 /// `gl.blendFunc(ONE, ONE_MINUS_SRC_ALPHA)` of `c` over the unorm8 pixel `d`.
 #[inline]
 pub fn blend_pixel(d: [u8; 4], c: Rgba) -> [u8; 4] {
-    // The same per-channel operations as below, four lanes at once (exact, not approximated).
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        use core::arch::wasm32::*;
-        let one = f32x4_splat(1.0);
-        let src = f32x4_min(f32x4_max(f32x4(c[0], c[1], c[2], c[3]), f32x4_splat(0.0)), one);
-        // With alpha 1 the destination term is `dst / 255 * 0`, i.e. 0: skip reading it.
-        let x = if c[3] >= 1.0 {
-            f32x4_mul(src, f32x4_splat(255.0))
-        } else {
-            let inv = f32x4_splat(1.0 - c[3].clamp(0.0, 1.0));
-            let dst = f32x4_convert_u32x4(u32x4_extend_low_u16x8(u16x8_extend_low_u8x16(u32x4(
-                u32::from_ne_bytes(d),
-                0,
-                0,
-                0,
-            ))));
-            f32x4_mul(f32x4_add(src, f32x4_mul(f32x4_div(dst, f32x4_splat(255.0)), inv)), f32x4_splat(255.0))
-        };
-        let t = f32x4_trunc(x);
-        let up = f32x4_ge(f32x4_abs(f32x4_sub(x, t)), f32x4_splat(0.5));
-        let r = f32x4_add(t, v128_and(up, v128_bitselect(x, one, f32x4_splat(-0.0))));
-        let v = i32x4_trunc_sat_f32x4(f32x4_min(f32x4_max(r, f32x4_splat(0.0)), f32x4_splat(255.0)));
-        return u32x4_extract_lane::<0>(u8x16_narrow_i16x8(i16x8_narrow_i32x4(v, v), v)).to_ne_bytes();
+    cfg_select! {
+        any(
+            all(target_arch = "wasm32", target_feature = "simd128"),
+            target_arch = "x86_64",
+            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
+        ) => {
+            fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => super::simd::blend_pixel(simd, d, c))
+        }
+        _ => {
+            let mut d = d;
+            let inv = 1.0 - c[3].clamp(0.0, 1.0);
+            let opaque = c[3] >= 1.0;
+            for k in 0..4 {
+                let v = if opaque { c[k].clamp(0.0, 1.0) } else { c[k].clamp(0.0, 1.0) + d[k] as f32 / 255.0 * inv };
+                d[k] = round(v * 255.0).clamp(0.0, 255.0) as u8;
+            }
+            d
+        }
     }
-    #[allow(unreachable_code)]
-    let mut d = d;
-    let inv = 1.0 - c[3].clamp(0.0, 1.0);
-    let opaque = c[3] >= 1.0;
-    for k in 0..4 {
-        let v = if opaque { c[k].clamp(0.0, 1.0) } else { c[k].clamp(0.0, 1.0) + d[k] as f32 / 255.0 * inv };
-        d[k] = round(v * 255.0).clamp(0.0, 255.0) as u8;
-    }
-    d
 }
 
 /// What `Target::blend` writes for a color of alpha 1 (or more), whatever the pixel held: its
@@ -369,6 +402,8 @@ enum Coverage {
         x: [usize; 2],
         y: [usize; 2],
     },
+    /// One contiguous interval per scanline, including empty rows.
+    Rows(Vec<Range<usize>>),
     Pixels(Vec<bool>),
     /// The pixels whose entry in a row-major map shared by disjoint masks is this one's index.
     Owner(Rc<Vec<u32>>, u32),
@@ -379,21 +414,58 @@ impl Mask {
         Mask { w: 0, h: 0, coverage: Coverage::Rectangle { x: [0, 0], y: [0, 0] } }
     }
 
-    /// Disjoint masks from the index of each pixel's mask (row-major; `u32::MAX` for none).
-    pub fn from_owners(w: usize, h: usize, owners: Vec<u32>, count: usize) -> Vec<Mask> {
-        let owners = Rc::new(owners);
-        (0..count as u32).map(|i| Mask { w, h, coverage: Coverage::Owner(Rc::clone(&owners), i) }).collect()
+    /// Disjoint masks from the index of each pixel's mask (row-major, `u32::MAX` for none).
+    pub fn from_owners(w: usize, h: usize, count: usize, mut owners: impl Iterator<Item = u32>) -> Vec<Mask> {
+        let dense = |pixels: Vec<u32>| {
+            let owners = Rc::new(pixels);
+            (0..count as u32).map(|i| Mask { w, h, coverage: Coverage::Owner(Rc::clone(&owners), i) }).collect()
+        };
+        // Projected tile borders can curve. Store row intervals only when
+        // smaller than the shared pixel map and the coverage is contiguous.
+        if count.saturating_mul(size_of::<Range<usize>>()) >= w.saturating_mul(size_of::<u32>()) {
+            return dense(owners.collect());
+        }
+        let mut rows = vec![vec![0..0; h]; count];
+        for y in 0..h {
+            for x in 0..w {
+                let i = owners.next().unwrap();
+                if i == u32::MAX {
+                    continue;
+                }
+                let run = &mut rows[i as usize][y];
+                if run.end == 0 {
+                    run.start = x;
+                } else if run.end != x {
+                    // A second interval in this row. Recover the prefix from
+                    // the disjoint runs, without repeating any tile lookup.
+                    let mut pixels = Vec::with_capacity(w * h);
+                    pixels.resize(y * w + x, u32::MAX);
+                    for (id, tile) in rows.iter().enumerate() {
+                        for (r, span) in tile[..=y].iter().enumerate() {
+                            pixels[r * w + span.start..r * w + span.end].fill(id as u32);
+                        }
+                    }
+                    pixels.push(i);
+                    pixels.extend(owners);
+                    return dense(pixels);
+                }
+                run.end = x + 1;
+            }
+        }
+        rows.into_iter().map(|r| Mask { w, h, coverage: Coverage::Rows(r) }).collect()
     }
 
-    /// The part of row `y`'s pixels `x0..x1` inside a rectangular mask (`None` for other masks).
-    pub fn rect_run(&self, y: usize, x0: usize, x1: usize) -> Option<std::ops::Range<usize>> {
-        match &self.coverage {
-            Coverage::Rectangle { x: xs, y: ys } if y >= ys[0] && y < ys[1] => {
-                Some(x0.max(xs[0])..x1.min(xs[1]).max(x0.max(xs[0])))
-            }
-            Coverage::Rectangle { .. } => Some(x0..x0),
-            _ => None,
-        }
+    /// The covered portion of `x0..x1` on this scanline. Masks with holes
+    /// can have multiple intervals and require individual pixel tests.
+    pub fn clip_run(&self, y: usize, x0: usize, x1: usize) -> Option<Range<usize>> {
+        let (left, right) = match &self.coverage {
+            Coverage::Rectangle { x: xs, y: ys } if y >= ys[0] && y < ys[1] => (xs[0], xs[1]),
+            Coverage::Rectangle { .. } => return Some(x0..x0),
+            Coverage::Rows(rows) => (rows[y].start, rows[y].end),
+            _ => return None,
+        };
+        let start = left.max(x0);
+        Some(start..right.min(x1).max(start))
     }
 
     /// Whether the mask has a pixel in the area `[x0, y0, x1, y1)`, such as the pixels kept inside a
@@ -406,26 +478,30 @@ impl Mask {
         let rows = |r: usize| r * self.w + x0..r * self.w + x1;
         match &self.coverage {
             Coverage::Rectangle { x, y } => x[0].max(x0) < x[1].min(x1) && y[0].max(y0) < y[1].min(y1),
+            Coverage::Rows(spans) => spans[y0..y1].iter().any(|r| r.start.max(x0) < r.end.min(x1)),
             Coverage::Pixels(bits) => (y0..y1).any(|r| bits[rows(r)].contains(&true)),
             Coverage::Owner(owners, i) => (y0..y1).any(|r| owners[rows(r)].contains(i)),
         }
     }
 
-    #[inline]
+    // Called per fragment: LLVM keeps it out of line otherwise.
+    #[inline(always)]
     pub fn get(&self, x: usize, y: usize) -> bool {
         match &self.coverage {
             Coverage::Rectangle { x: xs, y: ys } => x >= xs[0] && x < xs[1] && y >= ys[0] && y < ys[1],
+            Coverage::Rows(rows) => rows[y].contains(&x),
             Coverage::Pixels(bits) => bits[y * self.w + x],
             Coverage::Owner(owners, i) => owners[y * self.w + x] == *i,
         }
     }
 
-    pub fn subtract(&mut self, other: &Mask) {
+    fn pixels_mut(&mut self) -> &mut [bool] {
         match &self.coverage {
-            Coverage::Rectangle { x, y } => {
+            Coverage::Rectangle { .. } | Coverage::Rows(_) => {
                 let mut bits = vec![false; self.w * self.h];
-                for row in y[0]..y[1] {
-                    bits[row * self.w + x[0]..row * self.w + x[1]].fill(true);
+                for y in 0..self.h {
+                    let row = self.clip_run(y, 0, self.w).unwrap();
+                    bits[y * self.w + row.start..y * self.w + row.end].fill(true);
                 }
                 self.coverage = Coverage::Pixels(bits);
             }
@@ -433,10 +509,17 @@ impl Mask {
             Coverage::Pixels(_) => {}
         }
         let Coverage::Pixels(bits) = &mut self.coverage else { unreachable!() };
+        bits
+    }
+
+    pub fn subtract(&mut self, other: &Mask) {
+        let w = self.w;
+        let bits = self.pixels_mut();
         match &other.coverage {
-            Coverage::Rectangle { x, y } => {
-                for row in y[0]..y[1] {
-                    bits[row * self.w + x[0]..row * self.w + x[1]].fill(false);
+            Coverage::Rectangle { .. } | Coverage::Rows(_) => {
+                for y in 0..other.h {
+                    let row = other.clip_run(y, 0, w).unwrap();
+                    bits[y * w + row.start..y * w + row.end].fill(false);
                 }
             }
             Coverage::Pixels(other) => {
@@ -456,7 +539,7 @@ impl Mask {
     /// tessellation of curved boundaries belong before this operation.
     pub fn from_quad(w: usize, h: usize, q: [[f64; 2]; 4]) -> Mask {
         // Decide from screen geometry, never from the geographic projection
-        // or camera bearing. Rotated/warped quads keep the general coverage path.
+        // or camera bearing.
         let area = (q[1][0] - q[0][0]) * (q[3][1] - q[0][1]);
         if area != 0.0
             && area.is_finite()
@@ -479,11 +562,26 @@ impl Mask {
             ];
             return Mask { w, h, coverage: Coverage::Rectangle { x, y } };
         }
-        let mut bits = vec![false; w * h];
+        // A rotated tile usually covers one interval per row. Check the
+        // actual triangle runs so even a folded quad preserves any gaps.
+        let mut mask = Mask { w, h, coverage: Coverage::Rows(vec![0..0; h]) };
         for tri in [[q[0], q[1], q[2]], [q[0], q[2], q[3]]] {
-            for_each_pixel(w, h, tri, |x, y, _| bits[y * w + x] = true);
+            for_each_run(w, h, tri, |y, x0, x1| {
+                if let Coverage::Rows(rows) = &mut mask.coverage {
+                    let run = &mut rows[y];
+                    if run.start == run.end {
+                        *run = x0..x1;
+                        return;
+                    }
+                    if run.start <= x1 && x0 <= run.end {
+                        *run = run.start.min(x0)..run.end.max(x1);
+                        return;
+                    }
+                }
+                mask.pixels_mut()[y * w + x0..y * w + x1].fill(true);
+            });
         }
-        Mask { w, h, coverage: Coverage::Pixels(bits) }
+        mask
     }
 }
 
@@ -528,7 +626,36 @@ pub(super) struct Setup {
     y1: i64,
 }
 
+/// The first center on or to the right of a non-horizontal edge, clipped
+/// to lo..hi. Use the same two products and base point as the edge test.
+/// The intersection only supplies a guess, checked on both sides in case
+/// of rounding or cancellation near a pixel center.
+#[inline]
+fn edge_cut(mut lo: i64, mut hi: i64, x: f64, dy: f64, y_term: f64) -> i64 {
+    let y_term = if dy < 0.0 { -y_term } else { y_term };
+    let dy = dy.abs();
+    let before = |i: i64| dy * (i as f64 + 0.5 - x) < y_term;
+    let hint = ((x + y_term / dy - 0.5).ceil() as i64).clamp(lo, hi);
+    if hint > lo && !before(hint - 1) {
+        hi = hint - 1;
+    } else if hint < hi && before(hint) {
+        lo = hint + 1;
+    } else {
+        return hint;
+    }
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if before(mid) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
 impl Setup {
+    #[inline(always)]
     fn new(clip: [usize; 4], p: [[f64; 2]; 3]) -> Option<Setup> {
         let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[1][1] - p[0][1]) * (p[2][0] - p[0][0]);
         if area == 0.0 || !area.is_finite() {
@@ -537,13 +664,17 @@ impl Setup {
         // Normalize to positive orientation.
         let (p, flip) = if area < 0.0 { ([p[0], p[2], p[1]], true) } else { (p, false) };
         let area = area.abs();
-        let min_x = p.iter().map(|v| v[0]).fold(f64::INFINITY, f64::min);
-        let max_x = p.iter().map(|v| v[0]).fold(f64::NEG_INFINITY, f64::max);
-        let min_y = p.iter().map(|v| v[1]).fold(f64::INFINITY, f64::min);
-        let max_y = p.iter().map(|v| v[1]).fold(f64::NEG_INFINITY, f64::max);
-        let x0 = (min_x - 0.5).ceil().max(clip[0] as f64) as i64;
+        // A finite area means finite corners (an infinite or NaN coordinate makes it infinite or
+        // NaN), so plain comparisons give the bounds: `f64::min` and `max` would also test for NaN,
+        // which costs more than the comparison in WASM. Ties between zeros of either sign round to
+        // the same integer bounds.
+        let lo = |a: f64, b: f64| if b < a { b } else { a };
+        let hi = |a: f64, b: f64| if b > a { b } else { a };
+        let (min_x, max_x) = (lo(lo(p[0][0], p[1][0]), p[2][0]), hi(hi(p[0][0], p[1][0]), p[2][0]));
+        let (min_y, max_y) = (lo(lo(p[0][1], p[1][1]), p[2][1]), hi(hi(p[0][1], p[1][1]), p[2][1]));
+        let x0 = hi((min_x - 0.5).ceil(), clip[0] as f64) as i64;
         let x1 = ((max_x - 0.5).floor() as i64).min(clip[2] as i64 - 1);
-        let y0 = (min_y - 0.5).ceil().max(clip[1] as f64) as i64;
+        let y0 = hi((min_y - 0.5).ceil(), clip[1] as f64) as i64;
         let y1 = ((max_y - 0.5).floor() as i64).min(clip[3] as i64 - 1);
         if x0 > x1 || y0 > y1 {
             return None;
@@ -567,68 +698,68 @@ impl Setup {
 
     /// Calls `f(y, x0, x1)` for each run `x0..x1` of covered pixels in row `y`.
     pub(super) fn runs(&self, mut f: impl FnMut(usize, usize, usize)) {
-        let (x0, x1) = (self.x0, self.x1);
+        #[cfg(any(
+            all(target_arch = "wasm32", target_feature = "simd128"),
+            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+            target_arch = "x86_64"
+        ))]
+        if self.x1 - self.x0 < 8 {
+            // Row by row, the runs of consecutive pixels inside all three edges, from the left.
+            let mut masks = [0u8; narrow::ROWS];
+            let mut y = self.y0;
+            while y <= self.y1 {
+                let n = self.narrow_masks(y, &mut masks);
+                for (i, &mask) in masks[..n].iter().enumerate() {
+                    let mut inside = mask as u32;
+                    while inside != 0 {
+                        let start = inside.trailing_zeros();
+                        let len = (!(inside >> start)).trailing_zeros();
+                        let x = self.x0 as usize + start as usize;
+                        f((y + i as i64) as usize, x, x + len as usize);
+                        inside &= !(((1u32 << len) - 1) << start);
+                    }
+                }
+                y += n as i64;
+            }
+            return;
+        }
+        let (x0, x1) = (self.x0, self.x1 + 1);
         'rows: for y in self.y0..=self.y1 {
             let cy = y as f64 + 0.5;
             let (mut row_x0, mut row_x1) = (x0, x1);
-            // Whether every pixel of row_x0..=row_x1 is known to be inside.
-            let mut exact = false;
-            // Direct testing is cheaper than span setup for short rows (e.g. glyph quads).
-            if x1 - x0 >= 8 {
-                exact = true;
-                // Each edge is monotone along a scanline. An intersection suggests its pixel
-                // boundary, but only the original edge predicate can confirm it. Binary search
-                // handles rounding/cancellation without changing coverage or shared-edge rules.
-                for &(a, dx, dy, sign, include) in &self.edges {
-                    let value = |x: i64| sign * (dx * (cy - a[1]) - dy * (x as f64 + 0.5 - a[0]));
-                    let outside = |e: f64| e < 0.0 || (e == 0.0 && !include);
-                    let (left, right) = (value(row_x0), value(row_x1));
-                    // Non-finite edge intermediates need the original per-pixel behavior.
-                    if !left.is_finite() || !right.is_finite() {
-                        exact = false;
-                        continue;
+            // Both left (inclusive) and right (exclusive) edges cut the row
+            // at the first pixel center on or to the right of the edge.
+            let mut exact = true;
+            for &(a, dx, dy, sign, include) in &self.edges {
+                let y_term = dx * (cy - a[1]);
+                if !y_term.is_finite() || !dy.is_finite() {
+                    // Overflow may give NaN in the original edge test.
+                    exact = false;
+                    continue;
+                }
+                if dy == 0.0 {
+                    let e = sign * y_term;
+                    if e < 0.0 || (e == 0.0 && !include) {
+                        continue 'rows;
                     }
-                    let (left_out, right_out) = (outside(left), outside(right));
-                    if left_out == right_out {
-                        if left_out {
-                            continue 'rows;
-                        }
-                        continue;
-                    }
-                    let (mut lo, mut hi) = (row_x0, row_x1);
-                    let crossing = a[0] + dx * (cy - a[1]) / dy - 0.5;
-                    let hint = (if left_out { crossing.ceil() } else { crossing.floor() + 1.0 }) as i64;
-                    if hint > lo
-                        && hint <= hi
-                        && outside(value(hint - 1)) == left_out
-                        && outside(value(hint)) != left_out
-                    {
-                        lo = hint - 1;
-                        hi = hint;
-                    }
-                    while hi - lo > 1 {
-                        let mid = lo + (hi - lo) / 2;
-                        if outside(value(mid)) == left_out {
-                            lo = mid;
-                        } else {
-                            hi = mid;
-                        }
-                    }
-                    if left_out {
-                        row_x0 = hi;
-                    } else {
-                        row_x1 = lo;
-                    }
+                    continue;
+                }
+                let cut = edge_cut(row_x0, row_x1, a[0], dy, y_term);
+                if include {
+                    row_x0 = cut;
+                } else {
+                    row_x1 = cut;
+                }
+                if row_x0 >= row_x1 {
+                    continue 'rows;
                 }
             }
             if exact {
-                if row_x0 <= row_x1 {
-                    f(y as usize, row_x0 as usize, row_x1 as usize + 1);
-                }
+                f(y as usize, row_x0 as usize, row_x1 as usize);
                 continue;
             }
             let mut run: Option<i64> = None;
-            for x in row_x0..=row_x1 {
+            for x in row_x0..row_x1 {
                 let cx = x as f64 + 0.5;
                 let inside = self.edges.iter().all(|(a, dx, dy, sign, include)| {
                     let e = sign * (dx * (cy - a[1]) - dy * (cx - a[0]));
@@ -644,8 +775,84 @@ impl Setup {
                 }
             }
             if let Some(r) = run {
-                f(y as usize, r as usize, row_x1 as usize + 1);
+                f(y as usize, r as usize, row_x1 as usize);
             }
+        }
+    }
+}
+
+/// `Setup::runs` of triangles up to 8 pixels wide, a pair of pixels at a time.
+#[cfg(any(
+    all(target_arch = "wasm32", target_feature = "simd128"),
+    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+    target_arch = "x86_64"
+))]
+mod narrow {
+    use super::Setup;
+
+    /// Rows per `Setup::narrow_masks` call.
+    pub(super) const ROWS: usize = 32;
+
+    impl Setup {
+        /// For a triangle up to 8 pixels wide (most line segments and many fill triangles), the
+        /// pixels of rows `y..` inside all three edges: bit `k` of `masks[i]` for pixel `x0 + k` of row
+        /// `y + i`. Returns the number of rows written (up to `ROWS`). Outside the closure of
+        /// `runs`, so that there is one copy of it.
+        #[inline(never)]
+        pub(super) fn narrow_masks(&self, y: i64, masks: &mut [u8; ROWS]) -> usize {
+            let n = ((self.y1 - y + 1) as usize).min(ROWS);
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            let simd = fearless_simd::WasmSimd128::assume_supported();
+            #[cfg(all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"))]
+            let simd = fearless_simd::Level::baseline().as_neon().unwrap();
+            #[cfg(target_arch = "x86_64")]
+            return fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => match self.x1 - self.x0 {
+                0..4 => self.pair_masks::<_, 2>(simd, y, &mut masks[..n]),
+                _ => self.pair_masks::<_, 4>(simd, y, &mut masks[..n]),
+            });
+            #[cfg(not(target_arch = "x86_64"))]
+            match self.x1 - self.x0 {
+                0..4 => self.pair_masks::<_, 2>(simd, y, &mut masks[..n]),
+                _ => self.pair_masks::<_, 4>(simd, y, &mut masks[..n]),
+            }
+        }
+
+        /// `narrow_masks` for a triangle at most `2 P` pixels wide: each row's pixels are tested two at
+        /// a time against the edge values `sign (dx (cy - a.y) - dy (cx - a.x))` of `runs`, rounded the
+        /// same way. `dy (cx - a.x)` does not depend on the row and is computed once.
+        #[inline(always)]
+        fn pair_masks<S: fearless_simd::Simd, const P: usize>(&self, simd: S, y: i64, masks: &mut [u8]) -> usize {
+            use fearless_simd::f64x2;
+            use fearless_simd::prelude::*;
+            let x0 = self.x0 as usize;
+            let zero = f64x2::splat(simd, 0.0);
+            // Pixel centers x + 0.5 of the pairs (x0, x0 + 1), (x0 + 2, x0 + 3), ...
+            let centers: [f64x2<S>; P] = std::array::from_fn(|k| {
+                f64x2::simd_from(simd, [(x0 + 2 * k) as f64 + 0.5, (x0 + 2 * k + 1) as f64 + 0.5])
+            });
+            // `sign (row - term)` as `sign row - sign term`: negating is exact, so the edge values
+            // are the same (up to the sign of a zero, which the tests below ignore).
+            let terms: [[f64x2<S>; P]; 3] = self.edges.map(|(a, _, dy, sign, _)| {
+                let (ax, dy, sign) = (f64x2::splat(simd, a[0]), f64x2::splat(simd, dy), f64x2::splat(simd, sign));
+                centers.map(|cx| sign * (dy * (cx - ax)))
+            });
+            let row_mask = (1u32 << (self.x1 - self.x0 + 1)) - 1;
+            for (i, mask) in masks.iter_mut().enumerate() {
+                let cy = (y + i as i64) as f64 + 0.5;
+                // Lane j of pair k: pixel x0 + 2k + j is outside an edge.
+                let mut outside = [simd.splat_mask64x2(false); P];
+                for (&(a, dx, _, sign, include), terms) in self.edges.iter().zip(&terms) {
+                    let row = f64x2::splat(simd, sign * (dx * (cy - a[1])));
+                    for (out, &term) in outside.iter_mut().zip(terms) {
+                        let e = row - term;
+                        // `e < 0 || (e == 0 && !include)`, false for NaN as there.
+                        *out |= if include { e.simd_lt(zero) } else { e.simd_le(zero) };
+                    }
+                }
+                let bits = outside.iter().enumerate().fold(0, |m, (k, out)| m | (out.to_bitmask() as u32) << (2 * k));
+                *mask = (!bits & row_mask) as u8;
+            }
+            masks.len()
         }
     }
 }
@@ -781,12 +988,63 @@ mod tests {
         let mut holed = Mask::from_quad(w, h, quad([20.0, 15.0], 9.0, 0.3));
         holed.subtract(&Mask::from_quad(w, h, quad([20.0, 15.0], 5.0, 0.0)));
         masks.push(holed);
-        let owners = (0..w * h).map(|p| if p % w < 9 { u32::MAX } else { (p % w >= 25) as u32 }).collect();
-        masks.extend(Mask::from_owners(w, h, owners, 3));
+        let owners = (0..w * h).map(|p| if p % w < 9 { u32::MAX } else { (p % w >= 25) as u32 });
+        masks.extend(Mask::from_owners(w, h, 3, owners));
         let areas = [[0, 0, 40, 30], [4, 4, 36, 26], [17, 12, 23, 18], [0, 0, 8, 30], [35, 25, 99, 99], [7, 7, 7, 20]];
         for (i, m) in masks.iter().enumerate() {
             for a in areas {
                 assert_eq!(m.has_pixel_inside(a), read(m, a), "mask {i}, {a:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn unpremultiply_preserves_empty_and_opaque_pixels_and_handles_tails() {
+        // One varying alpha per block, at every possible position and tail length.
+        for slot in 0..16 {
+            let mut t = Target::new(16 * 256 + slot, 1);
+            let (blocks, tail) = t.px.as_chunks_mut::<16>();
+            for (a, block) in blocks.iter_mut().enumerate() {
+                for (i, p) in block.iter_mut().enumerate() {
+                    *p = [17, 83, 255, if i % 2 == 0 { 255 } else { 0 }];
+                }
+                block[slot][3] = a as u8;
+            }
+            tail.fill([7, 37, 99, 128]);
+            let mut expected = t.px.clone();
+            unpremultiply(&mut expected);
+            assert_eq!(t.into_unpremultiplied(), expected.into_flattened());
+        }
+    }
+
+    #[test]
+    fn projected_masks_preserve_coverage_when_a_row_splits() {
+        let (w, h) = (32, 4);
+        let mut owners = (0..w * h)
+            .map(|p| match p % w {
+                0..=8 => 0,
+                12..=28 => 1,
+                _ => u32::MAX,
+            })
+            .collect::<Vec<_>>();
+        for (count, split) in [(3, false), (w, false), (3, true)] {
+            if split {
+                // Same tile on both sides of a gap, after two complete rows.
+                owners[2 * w + 24] = 0;
+            }
+            let masks = Mask::from_owners(w, h, count, owners.iter().copied());
+            for (id, mask) in masks.iter().enumerate() {
+                for y in 0..h {
+                    let clipped = mask.clip_run(y, 3, 27);
+                    assert_eq!(clipped.is_some(), count < w && !split);
+                    for x in 0..w {
+                        let covered = owners[y * w + x] == id as u32;
+                        assert_eq!(mask.get(x, y), covered);
+                        if let Some(run) = &clipped {
+                            assert_eq!(run.contains(&x), covered && (3..27).contains(&x));
+                        }
+                    }
+                }
             }
         }
     }
@@ -895,6 +1153,24 @@ mod tests {
     }
 
     #[test]
+    fn scanline_width_and_row_batch_boundaries() {
+        let (w, h) = (16, 70);
+        for width in 1..=9 {
+            let right = 2.5 + f64::from(width - 1);
+            let p = [[2.5, -0.5], [right, 65.5], [2.25, 70.5]];
+            for triangle in [p, [p[0], p[2], p[1]]] {
+                let expected = reference_pixels(w, h, triangle);
+                let mut actual = vec![None; w * h];
+                for_each_pixel(w, h, triangle, |x, y, b| {
+                    assert!(actual[y * w + x].is_none());
+                    actual[y * w + x] = Some(b.map(f64::to_bits));
+                });
+                assert_eq!(actual, expected, "width {width}");
+            }
+        }
+    }
+
+    #[test]
     fn scanlines_preserve_coverage_and_weight_bits() {
         let (w, h) = (64, 32);
         let check = |p| {
@@ -956,6 +1232,28 @@ mod tests {
             }
         }
         assert!(opaque_pixel([1.0, 1.0, 1.0, 0.99]).is_none());
+    }
+
+    #[test]
+    fn replace_run_matches_blend_without_changing_depth() {
+        for cull in [false, true] {
+            let mut t = Target::new(8, 1);
+            t.layer = 2;
+            t.cull = cull;
+            t.occ = vec![0, 3, 1, 2, 5, 2, 0, 9];
+            t.opaque = vec![false; 8];
+            let c = [0.125, 0.75, 0.5, 1.0];
+            let mut expected = t.px.clone();
+            for i in 1..7 {
+                if t.visible(i) {
+                    expected[i] = blend_pixel(expected[i], c);
+                }
+            }
+            t.replace_run(1..7, opaque_pixel(c).unwrap());
+            assert_eq!(t.px, expected);
+            assert_eq!(t.occ, [0, 3, 1, 2, 5, 2, 0, 9]);
+            assert!(!t.opaque.contains(&true));
+        }
     }
 
     #[test]
