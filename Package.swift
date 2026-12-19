@@ -12,8 +12,8 @@ let package = Package(
     targets: [
         .binaryTarget(
             name: "Ml2drenderFFI",
-            url: "https://github.com/Kanahiro/ml2drender/releases/download/v0.0.0/Ml2drenderFFI.xcframework.zip",
-            checksum: "0000000000000000000000000000000000000000000000000000000000000000"
+            url: "https://github.com/Kanahiro/ml2drender/releases/download/v1.1.0/Ml2drenderFFI.xcframework.zip",
+            checksum: "a0c5ed5d1ecd7574b97ab501b2f4fc3170ff1e474543f50237a9aa30264f6ee1"
         ),
         .target(name: "Ml2drender", dependencies: ["Ml2drenderFFI"], path: "crates/apple/Sources/Ml2drender"),
     ]
