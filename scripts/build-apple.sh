@@ -4,9 +4,9 @@
 # builds on Linux: the Info.plist is written by hand instead of `xcodebuild -create-xcframework`.
 # Also zips it (Ml2drenderFFI.xcframework.zip) and prints the zip's checksum. The zip is byte-identical on hosts of
 # the same triple: cargo hashes the host into the metadata of build scripts and so of every crate above them. CI
-# (build.yml's apple job) builds on aarch64-apple-darwin, so an Apple silicon Mac gets its checksum.
+# (build.yml's apple job and release.yml) builds on aarch64-apple-darwin, so an Apple silicon Mac gets its checksum.
 #   --check  fail if Package.swift names this version's zip with another checksum (CI)
-#   --write  point Package.swift at this version's zip and its checksum (when bumping the version for a release)
+#   --write  point Package.swift at this version's zip and its checksum (release.yml, in the release's tag)
 set -eu
 mode=${1:-}
 cd "$(dirname "$0")/.."
@@ -66,7 +66,7 @@ url="https://github.com/Kanahiro/ml2drender/releases/download/v$version/Ml2drend
 case $mode in
 --check)
   if grep -q "url: \"$url\"" Package.swift && ! grep -q "checksum: \"$checksum\"" Package.swift; then
-    echo "Package.swift names $url with another checksum: write $checksum (\`pnpm build:apple --write\` on an Apple silicon Mac)" >&2
+    echo "Package.swift names $url with another checksum: write $checksum (\`pnpm build:apple --write\` on an Apple silicon Mac, or run release.yml)" >&2
     exit 1
   fi
   ;;
