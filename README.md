@@ -35,7 +35,7 @@ npm install @ml2drender/node   # native Node.js addon
 pip install ml2drender         # Python
 ```
 
-For Swift (iOS 15+, macOS 12+, arm64), add the package `https://github.com/Kanahiro/ml2drender` with Swift Package Manager (Xcode: File › Add Package Dependencies; it is in the releases from the one after 1.0.0) and depend on its `Ml2drender` library.
+For Swift (iOS 15+, macOS 12+, arm64), add the package `https://github.com/Kanahiro/ml2drender` with Swift Package Manager (Xcode: File › Add Package Dependencies; it is in the releases from the one after 1.0.0) and depend on its `Ml2drender` library. The Swift package is experimental: its API and distribution may change in any release, and it is tested only in CI (no app uses it yet).
 
 | Package | Runs in | API |
 |---|---|---|
@@ -43,7 +43,7 @@ For Swift (iOS 15+, macOS 12+, arm64), add the package `https://github.com/Kanah
 | [`@ml2drender/node`](https://github.com/Kanahiro/ml2drender/tree/main/packages/ml2drender-node#readme) | Node.js (Linux, macOS, Windows) | The same [JavaScript API](#javascript-api) (without the `wasm` option), on a native addon: renders and encodes run in parallel on libuv's thread pool, off the JS thread. |
 | [`ml2drender` on PyPI](https://github.com/Kanahiro/ml2drender/tree/main/crates/python#readme) | CPython 3.11+ (Linux, macOS, Windows) | The same API as the JavaScript packages, with Python names (`MapRenderer(style)`, `await renderer.render_tile(Tile(z, x, y))`…). Async HTTP fetching with HTTPX by default, with an optional async `load_resource(url)` callback. |
 
-| [Swift package](https://github.com/Kanahiro/ml2drender/tree/main/crates/apple) | iOS 15+, macOS 12+ (arm64; iOS simulators on Apple silicon) | The same API as the JavaScript packages, with Swift names (`try MapRenderer(style: json)`, `try await renderer.renderTile(Tile(z: z, x: x, y: y))`, `image.pngData()`…). Fetching with `URLSession` by default. `StyleTileOverlay` draws a style in MapKit. |
+| [Swift package](https://github.com/Kanahiro/ml2drender/tree/main/crates/apple) (experimental) | iOS 15+, macOS 12+ (arm64; iOS simulators on Apple silicon) | The same API as the JavaScript packages, with Swift names (`try MapRenderer(style: json)`, `try await renderer.renderTile(Tile(z: z, x: x, y: y))`, `image.pngData()`…). Fetching with `URLSession` by default. `StyleTileOverlay` draws a style in MapKit. |
 
 All of them draw with the same Rust core. To build from source, see [Development](#development).
 
@@ -228,7 +228,7 @@ The core is a plain Rust crate with no I/O, so it can be wrapped for other hosts
 
 - **Node.js (Node-API):** [`@ml2drender/node`](https://github.com/Kanahiro/ml2drender/tree/main/packages/ml2drender-node#readme), from [`crates/napi`](https://github.com/Kanahiro/ml2drender/tree/main/crates/napi).
 - **Python:** [`ml2drender` on PyPI](https://github.com/Kanahiro/ml2drender/tree/main/crates/python#readme), from [`crates/python`](https://github.com/Kanahiro/ml2drender/tree/main/crates/python) (PyO3, abi3).
-- **Swift (iOS / macOS):** the [Swift package](#installation) (`Package.swift` at the root, with the XCFramework attached to the release), from [`crates/apple`](https://github.com/Kanahiro/ml2drender/tree/main/crates/apple) (a C ABI over the core).
+- **Swift (iOS / macOS, experimental):** the [Swift package](#installation) (`Package.swift` at the root, with the XCFramework attached to the release), from [`crates/apple`](https://github.com/Kanahiro/ml2drender/tree/main/crates/apple) (a C ABI over the core).
 - **Rust:** the `ml2drender` crate in [`crates/core`](https://github.com/Kanahiro/ml2drender/tree/main/crates/core) (not on crates.io). `Renderer::new(style, View::tile(z, x, y, 256))`, then `needs()` / `provide()` / `render()`.
 
 ## Conformance
