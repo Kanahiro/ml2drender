@@ -224,6 +224,7 @@ The core is a plain Rust crate with no I/O, so it can be wrapped for other hosts
 
 - **Node.js (Node-API):** [`@ml2drender/node`](https://github.com/Kanahiro/ml2drender/tree/main/packages/ml2drender-node#readme), from [`crates/napi`](https://github.com/Kanahiro/ml2drender/tree/main/crates/napi).
 - **Python:** [`ml2drender` on PyPI](https://github.com/Kanahiro/ml2drender/tree/main/crates/python#readme), from [`crates/python`](https://github.com/Kanahiro/ml2drender/tree/main/crates/python) (PyO3, abi3).
+- **Swift (iOS / macOS):** the Swift package in [`crates/apple`](https://github.com/Kanahiro/ml2drender/tree/main/crates/apple) (not published yet; build its XCFramework with `pnpm build:apple`). The same API as the JavaScript packages, with Swift names (`try MapRenderer(style: json)`, `try await renderer.renderTile(Tile(z: z, x: x, y: y))`, `image.pngData()`…), fetching with `URLSession` by default. `StyleTileOverlay` draws a style in MapKit.
 - **Rust:** the `ml2drender` crate in [`crates/core`](https://github.com/Kanahiro/ml2drender/tree/main/crates/core) (not on crates.io). `Renderer::new(style, View::tile(z, x, y, 256))`, then `needs()` / `provide()` / `render()`.
 
 ## Conformance
@@ -276,6 +277,7 @@ pnpm test:expression   # expression tests → target/test-report/expression/
 pnpm build:native      # Node-API addon → packages/ml2drender-node/native/
 pnpm test:node         # Node-API addon tests
 pnpm test:python       # Python binding tests (uses uv)
+pnpm build:apple       # Swift package's XCFramework → crates/apple/ (then swift test --package-path crates/apple on macOS)
 pnpm build:docs        # API reference (TypeDoc) → target/docs/
 pnpm bench base=<dir> head=.   # compares WASM performance between two checkouts
 ```
@@ -285,6 +287,7 @@ crates/core/               rendering engine (sans-IO)
 crates/wasm/               C ABI for WebAssembly
 crates/napi/               Node-API addon
 crates/python/             Python extension
+crates/apple/              Swift package and its C ABI (iOS, macOS)
 crates/cli/                test runner and native checks
 packages/ml2drender/       JavaScript API (WebAssembly)
 packages/ml2drender-node/  Node-API addon package

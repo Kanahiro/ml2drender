@@ -394,19 +394,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ml2drender-apple"
+version = "0.0.0"
+dependencies = [
+ "ml2drender",
+]
+
+[[package]]
 name = "ml2drender-cli"
 version = "0.0.0"
 dependencies = [
  "ml2drender",
  "png",
  "serde_json",
-]
-
-[[package]]
-name = "ml2drender-ios"
-version = "0.0.0"
-dependencies = [
- "ml2drender",
 ]
 
 [[package]]
