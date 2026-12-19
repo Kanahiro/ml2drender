@@ -11,8 +11,10 @@ import MapKit
 /// and return `MKTileOverlayRenderer(tileOverlay:)` from `mapView(_:rendererFor:)`. It replaces Apple's map
 /// (`canReplaceMapContent`). Tiles are drawn at the screen's scale (`contentScaleFactor`).
 public final class StyleTileOverlay: MKTileOverlay {
+    /// The renderer drawing the tiles.
     public let renderer: MapRenderer
 
+    /// An overlay of `renderer`'s tiles, `tileSize` (256 by default) CSS pixels square.
     public init(renderer: MapRenderer) {
         self.renderer = renderer
         super.init(urlTemplate: nil)

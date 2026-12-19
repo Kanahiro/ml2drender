@@ -338,6 +338,8 @@ private func fitLngLat(_ box: LngLatBox) throws -> View {
 /// need is fetched once. Decoding and drawing run on the renderer's actor, one at a time; the asynchronous API covers
 /// resource I/O.
 public actor MapRenderer {
+    /// Returns the bytes of the resource at a URL, or nil for a missing one; called concurrently, and cancelled
+    /// with the renders that need it.
     public typealias Loader = @Sendable (String) async throws -> Data?
 
     /// The style given to the renderer, for ``ProjectedRenderer/toStyle(tiles:)``.
@@ -552,6 +554,7 @@ private let defaultLoad: MapRenderer.Loader = { string in
 
 /// A ``MapRenderer`` drawing in a CRS (see ``MapRenderer/projected(_:)``).
 public struct ProjectedRenderer: Sendable {
+    /// The CRS drawn in.
     public let crs: Crs
     private let renderer: MapRenderer
     private let projjson: String
