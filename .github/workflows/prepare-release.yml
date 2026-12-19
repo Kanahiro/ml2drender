@@ -1,10 +1,11 @@
 # Run by hand on main after bumping the version, before publishing the release (publish.yml):
-# builds and tests the Swift package's XCFramework, points the root Package.swift at it (the release asset's URL
-# and checksum) in a commit pushed to main, and drafts the release v<version> on that commit with the XCFramework
-# attached. Publishing the draft tags that commit, so the tag's Package.swift names its own XCFramework (SwiftPM
-# reads the manifest at the tag, and the checksum is known only once the XCFramework is built), and runs
-# publish.yml. The commit is pushed with the workflow's token, so it starts no CI run (it changes Package.swift
-# only).
+# builds and tests the Swift package's XCFramework, opens a pull request that points the root Package.swift at it
+# (the release asset's URL and checksum), and drafts the release v<version> on main with the XCFramework attached.
+# Merge the pull request, then publish the draft: the tag goes on main as it is then, so the tag's Package.swift
+# names its own XCFramework (SwiftPM reads the manifest at the tag, and the checksum is known only once the
+# XCFramework is built), and publish.yml checks that it does.
+# Creating the pull request needs "Allow GitHub Actions to create and approve pull requests" (Settings › Actions ›
+# General). A pull request opened with the workflow's token starts no CI run; it changes Package.swift only.
 name: Prepare release
 
 on:
@@ -19,6 +20,7 @@ jobs:
     runs-on: macos-latest
     permissions:
       contents: write
+      pull-requests: write
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -33,7 +35,7 @@ jobs:
       - run: rustup toolchain install # rust-toolchain.toml
       - run: sh scripts/build-apple.sh
       - run: swift test --package-path crates/apple
-      - name: Point Package.swift at the release's XCFramework
+      - name: Open a pull request pointing Package.swift at the release's XCFramework
         run: |
           zip="$RUNNER_TEMP/Ml2drenderFFI.xcframework.zip"
           (cd crates/apple && zip -qry "$zip" Ml2drenderFFI.xcframework)
@@ -42,12 +44,15 @@ jobs:
           checksum=$(shasum -a 256 "$zip" | cut -d ' ' -f 1)
           sed -i '' -e "s|^\\( *\\)url: \".*\"|\\1url: \"$url\"|" \
             -e "s|^\\( *\\)checksum: \".*\"|\\1checksum: \"$checksum\"|" Package.swift
-          git diff
+          branch="swift-package-v$VERSION"
+          git switch -c "$branch"
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git commit -am "Point the Swift package at the XCFramework of v$VERSION"
-          git push origin HEAD:main
+          git push origin "$branch"
+          gh pr create --base main --head "$branch" --title "Point the Swift package at the XCFramework of v$VERSION" \
+            --body "The XCFramework (checksum \`$checksum\`) is attached to the draft release v$VERSION. Merge this, then publish the draft."
       - name: Draft the release
         run: |
           gh release create "v$VERSION" "$RUNNER_TEMP/Ml2drenderFFI.xcframework.zip" --draft \
-            --target "$(git rev-parse HEAD)" --title "v$VERSION" --generate-notes
+            --target main --title "v$VERSION" --generate-notes

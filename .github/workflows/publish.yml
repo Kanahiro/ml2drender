@@ -1,6 +1,7 @@
 # Runs on a published GitHub release (tag v<version>, publishes to both registries) or by hand.
-# Draft the release with prepare-release.yml, which attaches the Swift package's XCFramework and points
-# Package.swift at it (SwiftPM reads the package from the tag; there is no registry to publish to).
+# Draft the release with prepare-release.yml, which attaches the Swift package's XCFramework and opens a pull
+# request pointing Package.swift at it (SwiftPM reads the package from the tag; there is no registry to publish to).
+# Merge that pull request before publishing the draft.
 # Publish the version in the repository (all packages share it) to npm and PyPI.
 #   npm:  @ml2drender/wasm, @ml2drender/node and its platform packages (@ml2drender/node-<platform>-<arch>)
 #   PyPI: ml2drender (wheels only)

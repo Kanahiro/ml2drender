@@ -298,7 +298,7 @@ packages/ml2drender-node/  Node-API addon package
 examples/browser/          demo (Vite + MapLibre GL JS)
 ```
 
-You need Node.js (version in `.node-version`), pnpm (version in `packageManager`), Rust via rustup (version in `rust-toolchain.toml`), and uv for Python. CI (`.github/workflows/build.yml`) builds and tests every package on Linux, macOS and Windows. To release, bump the version, run `prepare-release.yml` (it builds the Swift package's XCFramework, points `Package.swift` at it and drafts the release), then publish the draft: `publish.yml` publishes to npm and PyPI.
+You need Node.js (version in `.node-version`), pnpm (version in `packageManager`), Rust via rustup (version in `rust-toolchain.toml`), and uv for Python. CI (`.github/workflows/build.yml`) builds and tests every package on Linux, macOS and Windows. To release, bump the version, run `prepare-release.yml` (it builds the Swift package's XCFramework, opens a pull request pointing `Package.swift` at it and drafts the release), merge that pull request, then publish the draft: `publish.yml` publishes to npm and PyPI.
 
 Design constraints and conventions are described in [AGENTS.md](https://github.com/Kanahiro/ml2drender/blob/main/AGENTS.md) (in Japanese). Issues and pull requests are welcome. A change to rendering should keep `pnpm test:render` results unchanged, or explain why they change.
 
