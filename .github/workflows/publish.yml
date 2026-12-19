@@ -1,6 +1,7 @@
 # Runs on a published GitHub release (tag v<version>, publishes to both registries) or by hand.
 # Attaches the Swift package's XCFramework to the release: when bumping the version, point Package.swift at it
-# with `pnpm build:apple --write` (the zip is byte-identical wherever it builds; build.yml checks the checksum).
+# with `pnpm build:apple --write` on an Apple silicon Mac (the zip is byte-identical on the same host triple as
+# build.yml's apple job, which checks the checksum).
 # Publish the version in the repository (all packages share it) to npm and PyPI.
 #   npm:  @ml2drender/wasm, @ml2drender/node and its platform packages (@ml2drender/node-<platform>-<arch>)
 #   PyPI: ml2drender (wheels only)

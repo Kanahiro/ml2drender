@@ -120,24 +120,10 @@ jobs:
       - run: rustup toolchain install # rust-toolchain.toml
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Fails if Package.swift names this version's zip with another checksum.
-      - run: |
-          sh scripts/build-apple.sh --check
-          # Checksums of the zip and its files, to compare with a build elsewhere.
-          cd crates/apple
-          find Ml2drenderFFI.xcframework* -type f | LC_ALL=C sort | xargs shasum -a 256 > "$RUNNER_TEMP/checksums"
-          unzip -Z Ml2drenderFFI.xcframework.zip >> "$RUNNER_TEMP/checksums"
-          cat "$RUNNER_TEMP/checksums"
-          printf '```\n%s\n```\n' "$(cat "$RUNNER_TEMP/checksums")" >> "$GITHUB_STEP_SUMMARY"
-      - name: DEBUG reproducibility (temporary)
-        run: |
-          mkdir -p "$RUNNER_TEMP/ar" && cd "$RUNNER_TEMP/ar"
-          ar x "$GITHUB_WORKSPACE/crates/apple/Ml2drenderFFI.xcframework/ios-arm64/libml2drender_apple.a"
-          shasum -a 256 * | grep -v "compiler_builtins\|lse_" | head -20
-          f=$(ls | grep ml2drender_apple)
-          otool -l "$f" | head -60
-          size -m "$f" | head -40
-          strings -n 6 "$f" | grep -oE "/[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+" | sort -u | head -300
-          env | grep -iE "deploy|sdk|rust|cargo" | sort
+      # The zip that publish.yml attaches to a release. Fails if Package.swift names this version's zip with
+      # another checksum.
+      - run: sh scripts/build-apple.sh --check | tail -1 >> "$GITHUB_STEP_SUMMARY"
+        shell: bash
       - run: swift test --package-path crates/apple
       # The root Package.swift (for apps, with the release's XCFramework) still reads.
       - run: swift package dump-package > /dev/null

@@ -2,14 +2,15 @@
 # Builds crates/apple/Ml2drenderFFI.xcframework (static library + C header + module map), the binary target of
 # the Swift package in crates/apple, for iOS devices, iOS simulators and macOS, all arm64. Pure Rust, so it also
 # builds on Linux: the Info.plist is written by hand instead of `xcodebuild -create-xcframework`.
-# Also zips it (Ml2drenderFFI.xcframework.zip, byte-identical wherever it builds) and prints the zip's checksum.
+# Also zips it (Ml2drenderFFI.xcframework.zip) and prints the zip's checksum. The zip is byte-identical on hosts of
+# the same triple: cargo hashes the host into the metadata of build scripts and so of every crate above them. CI
+# (build.yml's apple job) builds on aarch64-apple-darwin, so an Apple silicon Mac gets its checksum.
 #   --check  fail if Package.swift names this version's zip with another checksum (CI)
 #   --write  point Package.swift at this version's zip and its checksum (when bumping the version for a release)
 set -eu
 mode=${1:-}
 cd "$(dirname "$0")/.."
-# Paths in panic locations made the same wherever it builds, so that the library is byte-identical
-# (Package.swift carries the checksum of the zip of a release).
+# Paths in panic locations made the same wherever it builds, so that the library is byte-identical.
 RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$PWD=/ml2drender"
 export RUSTFLAGS
 out=crates/apple/Ml2drenderFFI.xcframework
@@ -65,7 +66,7 @@ url="https://github.com/Kanahiro/ml2drender/releases/download/v$version/Ml2drend
 case $mode in
 --check)
   if grep -q "url: \"$url\"" Package.swift && ! grep -q "checksum: \"$checksum\"" Package.swift; then
-    echo "Package.swift names $url with another checksum: run \`pnpm build:apple --write\`" >&2
+    echo "Package.swift names $url with another checksum: write $checksum (\`pnpm build:apple --write\` on an Apple silicon Mac)" >&2
     exit 1
   fi
   ;;
