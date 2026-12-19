@@ -175,6 +175,16 @@ pub unsafe extern "C" fn ml2d_renderer_set_keep_buckets(r: *mut Renderer, keep: 
     unsafe { &mut *r }.set_keep_buckets(keep);
 }
 
+/// For overlapping renders (see `Renderer::set_ticket`): tiles needed or provided from now on are
+/// kept for render `ticket`.
+///
+/// # Safety
+/// `r` must be a live renderer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2d_renderer_set_ticket(r: *mut Renderer, ticket: u64) {
+    unsafe { &mut *r }.set_ticket(ticket);
+}
+
 /// The URLs still needed, newline-separated; empty when the renderer is ready.
 ///
 /// # Safety
@@ -205,24 +215,26 @@ pub unsafe extern "C" fn ml2d_renderer_provide(
     let _ = catch_unwind(AssertUnwindSafe(|| r.provide(&url, data)));
 }
 
-/// RGBA8 pixels (straight alpha), row by row. Call when `needs` is empty.
+/// RGBA8 pixels (straight alpha), row by row, keeping the tiles of renders with tickets from
+/// `oldest` on (0: none). Call when `needs` is empty.
 ///
 /// # Safety
 /// `r` must be a live renderer.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ml2d_renderer_render(r: *mut Renderer) -> Ml2dBytes {
+pub unsafe extern "C" fn ml2d_renderer_render(r: *mut Renderer, oldest: u64) -> Ml2dBytes {
     let r = unsafe { &mut *r };
-    bytes_result(|| r.render())
+    bytes_result(|| r.render_retaining(oldest))
 }
 
-/// The export source's tile (`Renderer::export_tile`). Call when `needs` is empty.
+/// The export source's tile (`Renderer::export_tile`), keeping the tiles of renders with tickets
+/// from `oldest` on. Call when `needs` is empty.
 ///
 /// # Safety
 /// `r` must be a live renderer.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ml2d_renderer_export_tile(r: *mut Renderer) -> Ml2dBytes {
+pub unsafe extern "C" fn ml2d_renderer_export_tile(r: *mut Renderer, oldest: u64) -> Ml2dBytes {
     let r = unsafe { &mut *r };
-    bytes_result(|| r.export_tile(0))
+    bytes_result(|| r.export_tile(oldest))
 }
 
 /// Tile `z/x/y` of the grid `grid` (JSON text, see `TileMatrixSet::parse`) of the CRS `projjson`

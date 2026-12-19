@@ -32,15 +32,20 @@ bool ml2d_renderer_set_projected_view(Ml2dRenderer *r, const uint8_t *projjson, 
 bool ml2d_renderer_set_export_source(Ml2dRenderer *r, const uint8_t *source, size_t len);
 void ml2d_renderer_set_keep_buckets(Ml2dRenderer *r, bool keep);
 
+// For overlapping renders: tiles needed or provided from now on are kept for render ticket (increasing per render;
+// set it before each call of the render).
+void ml2d_renderer_set_ticket(Ml2dRenderer *r, uint64_t ticket);
+
 // URLs still needed, newline-separated; empty when ready.
 Ml2dBytes ml2d_renderer_needs(Ml2dRenderer *r);
 // Bytes of a URL from needs; found = false for a missing resource (like HTTP 404).
 void ml2d_renderer_provide(Ml2dRenderer *r, const uint8_t *url, size_t url_len, const uint8_t *data, size_t data_len,
                            bool found);
-// RGBA8 (straight alpha), row by row. Call when needs is empty.
-Ml2dBytes ml2d_renderer_render(Ml2dRenderer *r);
-// The export source's tile. Call when needs is empty.
-Ml2dBytes ml2d_renderer_export_tile(Ml2dRenderer *r);
+// RGBA8 (straight alpha), row by row, keeping the tiles of renders with tickets from oldest on (the oldest in
+// progress; 0: none). Call when needs is empty.
+Ml2dBytes ml2d_renderer_render(Ml2dRenderer *r, uint64_t oldest);
+// The export source's tile, keeping tiles like ml2d_renderer_render. Call when needs is empty.
+Ml2dBytes ml2d_renderer_export_tile(Ml2dRenderer *r, uint64_t oldest);
 
 // Tile z/x/y of the grid (JSON text) of the CRS projjson into out[6]: min x, min y, max x, max y, height over
 // width, CRS units per CSS pixel at zoom 0. False on error.

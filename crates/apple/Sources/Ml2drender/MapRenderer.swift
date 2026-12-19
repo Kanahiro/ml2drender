@@ -334,7 +334,8 @@ private func fitLngLat(_ box: LngLatBox) throws -> View {
 /// first render `cacheTTL` seconds or more after they started being kept drops them. 0 disables reuse (and drops each
 /// layer bucket once drawn, lowering peak memory), `.infinity` never expires.
 ///
-/// Renders of one renderer take turns. Decoding and drawing run on the renderer's actor; the asynchronous API covers
+/// Renders of one renderer overlap: while one waits for resources, others fetch theirs, and a resource several of them
+/// need is fetched once. Decoding and drawing run on the renderer's actor, one at a time; the asynchronous API covers
 /// resource I/O.
 public actor MapRenderer {
     public typealias Loader = @Sendable (String) async throws -> Data?
@@ -343,11 +344,12 @@ public actor MapRenderer {
     public nonisolated let style: Data
     private let load: Loader
     private let ttl: TimeInterval
-    /// The reused core and when it was made (none with a TTL of 0).
-    private var cached: (core: Core, createdAt: TimeInterval)?
-    /// The core has one view: renders take turns.
-    private var busy = false
-    private var waiting: [CheckedContinuation<Void, Never>] = []
+    /// The core new renders use, until its TTL expires (with a TTL of 0: until no render uses it, or after
+    /// `overlapRenders` renders).
+    private var current: Slot?
+    /// Tickets of the renders in progress, increasing: the core keeps the tiles they need.
+    private var tickets: [UInt64] = []
+    private var lastTicket: UInt64 = 0
 
     /// Throws ``Ml2drenderError/invalidArgument(_:)`` if `style` is not a JSON object with a `layers` array.
     public init(style: Data, loadResource: Loader? = nil, cacheTTL: TimeInterval = 300) throws {
@@ -398,55 +400,127 @@ public actor MapRenderer {
     }
 
     func run(_ view: CoreView, exportSource: String?) async throws -> Data {
-        if busy {
-            await withCheckedContinuation { waiting.append($0) }
-        } else {
-            busy = true
-        }
-        defer {
-            if waiting.isEmpty { busy = false } else { waiting.removeFirst().resume() }
-        }
         try Task.checkCancellation()
-        let core = try acquire()
+        let slot = try acquire()
+        lastTicket += 1
+        let ticket = lastTicket
+        tickets.append(ticket)
+        defer {
+            tickets.removeAll { $0 == ticket }
+            release(slot)
+        }
+        let core = slot.core
         do {
-            try core.setView(view)
-            try core.setExportSource(exportSource)
-            let load = self.load
-            // Each batch reveals the next: sources, then tiles, then glyph ranges or raster parents.
-            var round = 0
-            while true {
+            // Each batch reveals the next: sources, then tiles, then glyph ranges or raster parents. Other renders
+            // move the core's view while this one awaits resources, so each round sets it again.
+            for round in 0... {
+                try core.setView(view)
+                try core.setExportSource(exportSource)
+                core.setTicket(ticket)
                 let urls = try core.needs()
                 if urls.isEmpty { break }
                 guard round < 32 else { throw Ml2drenderError.renderFailed("resource requests did not settle") }
-                // Leaving the group by an error cancels the other loads and waits for them.
-                let loaded = try await withThrowingTaskGroup(of: (String, Data?).self) { group in
-                    for url in urls { group.addTask { (url, try await load(url)) } }
-                    return try await group.reduce(into: [(String, Data?)]()) { $0.append($1) }
+                let loads = urls.map { fetch(slot, $0, ticket) }
+                do {
+                    for load in loads { try await load.task.value }
+                } catch {
+                    // Cancel the loads no other render waits for, and wait for them.
+                    let abandoned = loads.filter { $0.waiters -= 1; return $0.waiters == 0 }
+                    for load in abandoned {
+                        slot.pending[load.url] = nil
+                        load.task.cancel()
+                    }
+                    for load in abandoned { _ = try? await load.task.value }
+                    throw error
                 }
-                for (url, data) in loaded { core.provide(url, data) }
-                round += 1
+                try Task.checkCancellation()
             }
-            return try exportSource == nil ? core.render() : core.exportTile()
+            // Keep the tiles of every render in progress (the first ticket is the oldest).
+            let oldest = tickets[0]
+            return try exportSource == nil ? core.render(retaining: oldest) : core.exportTile(retaining: oldest)
         } catch {
-            // A core whose call failed may be inconsistent: the next render gets a new one.
-            if cached?.core === core { cached = nil }
+            // A core whose call failed may be inconsistent: later renders get a new one.
+            if current === slot { current = nil }
             throw error
         }
     }
 
-    /// The current core, replaced once older than the cache TTL. With a TTL of 0, each render gets its own.
-    private func acquire() throws -> Core {
-        let now = ProcessInfo.processInfo.systemUptime
-        if let cached, now - cached.createdAt < ttl { return cached.core }
-        let core = try Core(style: String(decoding: style, as: UTF8.self))
-        if ttl == 0 {
-            // A core that is not reused drops buckets as soon as they are drawn.
-            core.setKeepBuckets(false)
-            cached = nil
-        } else {
-            cached = (core, now)
+    /// The load of `url` into `slot`'s core, shared by the renders that need it. It is provided once, for the
+    /// newest of them, so that the core keeps it until they have all drawn. A render cancelled while it waits for loads
+    /// stops once they end.
+    private func fetch(_ slot: Slot, _ url: String, _ ticket: UInt64) -> Load {
+        if let shared = slot.pending[url] {
+            shared.ticket = max(shared.ticket, ticket)
+            shared.waiters += 1
+            return shared
         }
-        return core
+        let load = self.load
+        let shared = Load(url: url, ticket: ticket)
+        shared.task = Task {
+            defer { if slot.pending[url] === shared { slot.pending[url] = nil } }
+            let data = try await load(url)
+            slot.core.setTicket(shared.ticket)
+            slot.core.provide(url, data)
+        }
+        slot.pending[url] = shared
+        return shared
+    }
+
+    /// The current core, replaced once older than the cache TTL. With a TTL of 0, renders that overlap share one (up
+    /// to `overlapRenders`), dropped when the last of them ends.
+    private func acquire() throws -> Slot {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let slot = current, ttl == 0 ? slot.uses >= overlapRenders : now - slot.createdAt >= ttl {
+            current = nil
+        }
+        let slot: Slot
+        if let current {
+            slot = current
+        } else {
+            let core = try Core(style: String(decoding: style, as: UTF8.self))
+            // A core that is not reused drops buckets as soon as they are drawn.
+            if ttl == 0 { core.setKeepBuckets(false) }
+            slot = Slot(core: core, createdAt: now)
+            current = slot
+        }
+        slot.active += 1
+        slot.uses += 1
+        return slot
+    }
+
+    private func release(_ slot: Slot) {
+        slot.active -= 1
+        if ttl == 0, slot.active == 0, current === slot { current = nil }
+    }
+}
+
+/// Zero-TTL renders sharing one core: it keeps what every one of them needs, so too many would raise peak memory.
+private let overlapRenders = 16
+
+/// A core and the loads in flight for it; freed with the last render using it.
+private final class Slot {
+    let core: Core
+    let createdAt: TimeInterval
+    /// Renders using it, and renders that have used it.
+    var active = 0, uses = 0
+    var pending: [String: Load] = [:]
+
+    init(core: Core, createdAt: TimeInterval) {
+        self.core = core
+        self.createdAt = createdAt
+    }
+}
+
+/// A load shared by renders; `ticket` is the newest of them.
+private final class Load {
+    let url: String
+    var ticket: UInt64
+    var waiters = 1
+    var task: Task<Void, Error>!
+
+    init(url: String, ticket: UInt64) {
+        self.url = url
+        self.ticket = ticket
     }
 }
 

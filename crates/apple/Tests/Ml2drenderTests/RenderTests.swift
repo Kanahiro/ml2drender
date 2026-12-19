@@ -146,7 +146,7 @@ final class RenderTests: XCTestCase {
         let view = View(center: LngLat(140, 37), zoom: 4, width: 64, height: 32)
         let west = View(center: LngLat(120, 37), zoom: 4, width: 64, height: 32)
         let first = try await renderer.renderView(view)
-        // Overlapping renders of one renderer take turns, and reuse what was loaded.
+        // Overlapping renders of one renderer reuse what was loaded.
         async let moved = renderer.renderView(west)
         async let again = renderer.renderView(view)
         let (m, a) = try await (moved, again)
@@ -283,6 +283,49 @@ final class RenderTests: XCTestCase {
         let started = await gate.started
         XCTAssertEqual(started, ["test://first", "test://second"])
         XCTAssertEqual(image.data.count, 32 * 32 * 4)
+    }
+
+    func testOverlappingRenders() async throws {
+        // The renders of two tiles fetch at once (each tile's load waits for the other's), and a tile they both need
+        // is fetched once.
+        actor Gate {
+            var urls: [String] = []
+            var overlapped = false
+            var waiters: [CheckedContinuation<Void, Never>] = []
+            func arrive(_ url: String) async {
+                urls.append(url)
+                if Set(urls).isSuperset(of: ["test://1/0/0", "test://1/1/0"]) {
+                    overlapped = true
+                    open()
+                } else if !overlapped {
+                    await withCheckedContinuation { waiters.append($0) }
+                }
+            }
+            func open() {
+                waiters.forEach { $0.resume() }
+                waiters = []
+            }
+        }
+        let gate = Gate()
+        var object = styleObject
+        object["sources"] = ["points": ["type": "vector", "tiles": ["test://{z}/{x}/{y}"]]]
+        var layer = pointsLayer
+        layer["source-layer"] = "points"
+        object["layers"] = [layer]
+        let renderer = try MapRenderer(style: json(object), loadResource: { await gate.arrive($0); return nil })
+        // Rendering one tile at a time, the first load never returns: give up after a while.
+        let timeout = Task {
+            try await Task.sleep(nanoseconds: 5_000_000_000)
+            await gate.open()
+        }
+        async let west = renderer.renderTile(Tile(z: 1, x: 0, y: 0, tileSize: 512))
+        async let east = renderer.renderTile(Tile(z: 1, x: 1, y: 0, tileSize: 512))
+        async let again = renderer.renderTile(Tile(z: 1, x: 0, y: 0, tileSize: 512, pixelRatio: 2))
+        _ = try await (west, east, again)
+        timeout.cancel()
+        let (overlapped, urls) = await (gate.overlapped, gate.urls)
+        XCTAssert(overlapped, "\(urls)")
+        XCTAssertEqual(urls.count, Set(urls).count)
     }
 
     func testFailureCancelsOtherLoads() async throws {
