@@ -122,7 +122,9 @@ jobs:
       # Fails if Package.swift names this version's zip with another checksum.
       - run: |
           sh scripts/build-apple.sh --check
-          echo "Ml2drenderFFI.xcframework.zip $(shasum -a 256 crates/apple/Ml2drenderFFI.xcframework.zip | cut -d' ' -f1)" >> "$GITHUB_STEP_SUMMARY"
+          # Checksums of the zip and its files, to compare with a build elsewhere.
+          (cd crates/apple && echo '```' && find Ml2drenderFFI.xcframework* -type f | LC_ALL=C sort | xargs shasum -a 256 \
+            && unzip -Z Ml2drenderFFI.xcframework.zip && echo '```') >> "$GITHUB_STEP_SUMMARY"
       - run: swift test --package-path crates/apple
       # The root Package.swift (for apps, with the release's XCFramework) still reads.
       - run: swift package dump-package > /dev/null
