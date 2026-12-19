@@ -2,8 +2,16 @@
 # Builds crates/apple/Ml2drenderFFI.xcframework (static library + C header + module map), the binary target of
 # the Swift package in crates/apple, for iOS devices, iOS simulators and macOS, all arm64. Pure Rust, so it also
 # builds on Linux: the Info.plist is written by hand instead of `xcodebuild -create-xcframework`.
+# Also zips it (Ml2drenderFFI.xcframework.zip, byte-identical wherever it builds) and prints the zip's checksum.
+#   --check  fail if Package.swift names this version's zip with another checksum (CI)
+#   --write  point Package.swift at this version's zip and its checksum (when bumping the version for a release)
 set -eu
+mode=${1:-}
 cd "$(dirname "$0")/.."
+# Paths in panic locations made the same wherever it builds, so that the library is byte-identical
+# (Package.swift carries the checksum of the zip of a release).
+RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$PWD=/ml2drender"
+export RUSTFLAGS
 out=crates/apple/Ml2drenderFFI.xcframework
 rm -rf "$out"
 libraries=""
@@ -41,4 +49,29 @@ cat > "$out/Info.plist" <<END
 </dict>
 </plist>
 END
-echo "$out"
+# Same mtimes, modes, order and no extra fields, so that the zip is byte-identical too.
+zip=$PWD/$out.zip
+rm -f "$zip"
+(
+  cd crates/apple
+  find Ml2drenderFFI.xcframework -type d -exec chmod 755 {} + -o -type f -exec chmod 644 {} +
+  TZ=UTC find Ml2drenderFFI.xcframework -exec touch -t 200001010000 {} +
+  find Ml2drenderFFI.xcframework -type f | LC_ALL=C sort | TZ=UTC zip -qX -@ "$zip"
+)
+checksum=$(shasum -a 256 "$zip" | cut -d' ' -f1)
+echo "$zip $checksum"
+version=$(sed -n 's/^  "version": "\(.*\)",$/\1/p' packages/ml2drender/package.json)
+url="https://github.com/Kanahiro/ml2drender/releases/download/v$version/Ml2drenderFFI.xcframework.zip"
+case $mode in
+--check)
+  if grep -q "url: \"$url\"" Package.swift && ! grep -q "checksum: \"$checksum\"" Package.swift; then
+    echo "Package.swift names $url with another checksum: run \`pnpm build:apple --write\`" >&2
+    exit 1
+  fi
+  ;;
+--write)
+  sed -e "s|^\( *\)url: \".*\"|\1url: \"$url\"|" -e "s|^\( *\)checksum: \".*\"|\1checksum: \"$checksum\"|" \
+    Package.swift > Package.swift.tmp
+  mv Package.swift.tmp Package.swift
+  ;;
+esac

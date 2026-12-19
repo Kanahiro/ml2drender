@@ -1,7 +1,7 @@
 // swift-tools-version: 5.9
 // The Swift package (iOS, macOS) for apps: `.package(url: "https://github.com/Kanahiro/ml2drender", from: "<version>")`.
-// The XCFramework is the one attached to the release; .github/workflows/prepare-release.yml writes its URL and
-// checksum before the release is published. To develop and test with a local build, use crates/apple/Package.swift.
+// The XCFramework is the one attached to the release; `pnpm build:apple --write` writes its URL and checksum
+// when bumping the version. To develop and test with a local build, use crates/apple/Package.swift.
 import PackageDescription
 
 let package = Package(
