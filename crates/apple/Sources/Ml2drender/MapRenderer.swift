@@ -421,8 +421,17 @@ public actor MapRenderer {
                 if urls.isEmpty { break }
                 guard round < 32 else { throw Ml2drenderError.renderFailed("resource requests did not settle") }
                 let loads = urls.map { fetch(slot, $0, ticket) }
+                // Ends at the first failure, or when this render is cancelled.
+                var watcher: AsyncThrowingStream<Void, Error>.Continuation!
+                let settled = AsyncThrowingStream<Void, Error> { watcher = $0 }
+                for load in loads { load.watchers.append(watcher) }
                 do {
-                    for load in loads { try await load.task.value }
+                    var left = loads.count
+                    for try await _ in settled {
+                        left -= 1
+                        if left == 0 { break }
+                    }
+                    try Task.checkCancellation()
                 } catch {
                     // Cancel the loads no other render waits for, and wait for them.
                     let abandoned = loads.filter { $0.waiters -= 1; return $0.waiters == 0 }
@@ -433,7 +442,6 @@ public actor MapRenderer {
                     for load in abandoned { _ = try? await load.task.value }
                     throw error
                 }
-                try Task.checkCancellation()
             }
             // Keep the tiles of every render in progress (the first ticket is the oldest).
             let oldest = tickets[0]
@@ -446,24 +454,31 @@ public actor MapRenderer {
     }
 
     /// The load of `url` into `slot`'s core, shared by the renders that need it. It is provided once, for the
-    /// newest of them, so that the core keeps it until they have all drawn. A render cancelled while it waits for loads
-    /// stops once they end.
+    /// newest of them, so that the core keeps it until they have all drawn.
     private func fetch(_ slot: Slot, _ url: String, _ ticket: UInt64) -> Load {
         if let shared = slot.pending[url] {
             shared.ticket = max(shared.ticket, ticket)
             shared.waiters += 1
             return shared
         }
-        let load = self.load
         let shared = Load(url: url, ticket: ticket)
-        shared.task = Task {
-            defer { if slot.pending[url] === shared { slot.pending[url] = nil } }
-            let data = try await load(url)
-            slot.core.setTicket(shared.ticket)
-            slot.core.provide(url, data)
-        }
+        // On this actor, so it cannot end before the renders waiting for it watch it.
+        shared.task = Task { try await self.complete(shared, into: slot) }
         slot.pending[url] = shared
         return shared
+    }
+
+    private func complete(_ shared: Load, into slot: Slot) async throws {
+        defer { if slot.pending[shared.url] === shared { slot.pending[shared.url] = nil } }
+        do {
+            let data = try await load(shared.url)
+            slot.core.setTicket(shared.ticket)
+            slot.core.provide(shared.url, data)
+            for watcher in shared.watchers { watcher.yield() }
+        } catch {
+            for watcher in shared.watchers { watcher.finish(throwing: error) }
+            throw error
+        }
     }
 
     /// The current core, replaced once older than the cache TTL. With a TTL of 0, renders that overlap share one (up
@@ -516,6 +531,8 @@ private final class Load {
     let url: String
     var ticket: UInt64
     var waiters = 1
+    /// The renders waiting for it, told when it ends.
+    var watchers: [AsyncThrowingStream<Void, Error>.Continuation] = []
     var task: Task<Void, Error>!
 
     init(url: String, ticket: UInt64) {

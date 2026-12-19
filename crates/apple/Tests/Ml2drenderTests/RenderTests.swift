@@ -335,7 +335,9 @@ final class RenderTests: XCTestCase {
             func finish() { finished = true }
         }
         let flags = Flags()
-        let renderer = try MapRenderer(style: twoSources("test://fail", "test://pending"), loadResource: { url in
+        // Whichever of the two loads comes first.
+        for order in [("test://fail", "test://pending"), ("test://pending", "test://fail")] {
+        let renderer = try MapRenderer(style: twoSources(order.0, order.1), loadResource: { url in
             if url == "test://fail" { throw Offline() }
             do {
                 try await Task.sleep(nanoseconds: 10_000_000_000)
@@ -348,6 +350,30 @@ final class RenderTests: XCTestCase {
         await assertThrows({ try await renderer.renderTile(Tile(z: 0, x: 0, y: 0, tileSize: 32)) }, { $0 is Offline })
         let finished = await flags.finished
         XCTAssert(finished)
+        }
+    }
+
+    func testCancelStopsLoads() async throws {
+        actor Flags {
+            var cancelled = false
+            func cancel() { cancelled = true }
+        }
+        let flags = Flags()
+        let renderer = try MapRenderer(style: style, loadResource: { _ in
+            do {
+                try await Task.sleep(nanoseconds: 10_000_000_000)
+            } catch {
+                await flags.cancel()
+                throw error
+            }
+            return nil
+        })
+        let render = Task { try await renderer.renderTile(Tile(z: 0, x: 0, y: 0, tileSize: 32)) }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        render.cancel()
+        await assertThrows({ try await render.value }, { $0 is CancellationError })
+        let cancelled = await flags.cancelled
+        XCTAssert(cancelled)
     }
 
     func testDefaultLoaderReadsFiles() async throws {
