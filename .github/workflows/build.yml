@@ -123,8 +123,11 @@ jobs:
       - run: |
           sh scripts/build-apple.sh --check
           # Checksums of the zip and its files, to compare with a build elsewhere.
-          (cd crates/apple && echo '```' && find Ml2drenderFFI.xcframework* -type f | LC_ALL=C sort | xargs shasum -a 256 \
-            && unzip -Z Ml2drenderFFI.xcframework.zip && echo '```') >> "$GITHUB_STEP_SUMMARY"
+          cd crates/apple
+          find Ml2drenderFFI.xcframework* -type f | LC_ALL=C sort | xargs shasum -a 256 > "$RUNNER_TEMP/checksums"
+          unzip -Z Ml2drenderFFI.xcframework.zip >> "$RUNNER_TEMP/checksums"
+          cat "$RUNNER_TEMP/checksums"
+          printf '```\n%s\n```\n' "$(cat "$RUNNER_TEMP/checksums")" >> "$GITHUB_STEP_SUMMARY"
       - run: swift test --package-path crates/apple
       # The root Package.swift (for apps, with the release's XCFramework) still reads.
       - run: swift package dump-package > /dev/null
