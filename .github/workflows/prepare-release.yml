@@ -1,0 +1,53 @@
+# Run by hand on main after bumping the version, before publishing the release (publish.yml):
+# builds and tests the Swift package's XCFramework, points the root Package.swift at it (the release asset's URL
+# and checksum) in a commit pushed to main, and drafts the release v<version> on that commit with the XCFramework
+# attached. Publishing the draft tags that commit, so the tag's Package.swift names its own XCFramework (SwiftPM
+# reads the manifest at the tag, and the checksum is known only once the XCFramework is built), and runs
+# publish.yml. The commit is pushed with the workflow's token, so it starts no CI run (it changes Package.swift
+# only).
+name: Prepare release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  swift:
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Version (shared by the packages)
+        run: |
+          version=$(node -p "require('./packages/ml2drender/package.json').version")
+          test "$version" = "$(node -p "require('./packages/ml2drender-node/package.json').version")"
+          test "$version" = "$(sed -n 's/^version = "\(.*\)"/\1/p' crates/python/Cargo.toml)"
+          if gh release view "v$version" >/dev/null 2>&1; then echo "Release v$version exists"; exit 1; fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - run: rustup toolchain install # rust-toolchain.toml
+      - run: sh scripts/build-apple.sh
+      - run: swift test --package-path crates/apple
+      - name: Point Package.swift at the release's XCFramework
+        run: |
+          zip="$RUNNER_TEMP/Ml2drenderFFI.xcframework.zip"
+          (cd crates/apple && zip -qry "$zip" Ml2drenderFFI.xcframework)
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/v$VERSION/Ml2drenderFFI.xcframework.zip"
+          # SwiftPM's checksum of a binary target is the SHA-256 of its zip.
+          checksum=$(shasum -a 256 "$zip" | cut -d ' ' -f 1)
+          sed -i '' -e "s|^\\( *\\)url: \".*\"|\\1url: \"$url\"|" \
+            -e "s|^\\( *\\)checksum: \".*\"|\\1checksum: \"$checksum\"|" Package.swift
+          git diff
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -am "Point the Swift package at the XCFramework of v$VERSION"
+          git push origin HEAD:main
+      - name: Draft the release
+        run: |
+          gh release create "v$VERSION" "$RUNNER_TEMP/Ml2drenderFFI.xcframework.zip" --draft \
+            --target "$(git rev-parse HEAD)" --title "v$VERSION" --generate-notes

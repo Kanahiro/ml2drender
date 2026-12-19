@@ -35,13 +35,17 @@ npm install @ml2drender/node   # native Node.js addon
 pip install ml2drender         # Python
 ```
 
+For Swift (iOS 15+, macOS 12+, arm64), add the package `https://github.com/Kanahiro/ml2drender` with Swift Package Manager (Xcode: File › Add Package Dependencies; it is in the releases from the one after 1.0.0) and depend on its `Ml2drender` library.
+
 | Package | Runs in | API |
 |---|---|---|
 | [`@ml2drender/wasm`](#javascript-api) | browsers, Node.js, Deno, Cloudflare Workers | Everything below: fetching, Web Mercator and projected views, reprojected sources for GL JS. |
 | [`@ml2drender/node`](https://github.com/Kanahiro/ml2drender/tree/main/packages/ml2drender-node#readme) | Node.js (Linux, macOS, Windows) | The same [JavaScript API](#javascript-api) (without the `wasm` option), on a native addon: renders and encodes run in parallel on libuv's thread pool, off the JS thread. |
 | [`ml2drender` on PyPI](https://github.com/Kanahiro/ml2drender/tree/main/crates/python#readme) | CPython 3.11+ (Linux, macOS, Windows) | The same API as the JavaScript packages, with Python names (`MapRenderer(style)`, `await renderer.render_tile(Tile(z, x, y))`…). Async HTTP fetching with HTTPX by default, with an optional async `load_resource(url)` callback. |
 
-All three draw with the same Rust core. To build from source, see [Development](#development).
+| [Swift package](https://github.com/Kanahiro/ml2drender/tree/main/crates/apple) | iOS 15+, macOS 12+ (arm64; iOS simulators on Apple silicon) | The same API as the JavaScript packages, with Swift names (`try MapRenderer(style: json)`, `try await renderer.renderTile(Tile(z: z, x: x, y: y))`, `image.pngData()`…). Fetching with `URLSession` by default. `StyleTileOverlay` draws a style in MapKit. |
+
+All of them draw with the same Rust core. To build from source, see [Development](#development).
 
 ## Usage
 
@@ -224,7 +228,7 @@ The core is a plain Rust crate with no I/O, so it can be wrapped for other hosts
 
 - **Node.js (Node-API):** [`@ml2drender/node`](https://github.com/Kanahiro/ml2drender/tree/main/packages/ml2drender-node#readme), from [`crates/napi`](https://github.com/Kanahiro/ml2drender/tree/main/crates/napi).
 - **Python:** [`ml2drender` on PyPI](https://github.com/Kanahiro/ml2drender/tree/main/crates/python#readme), from [`crates/python`](https://github.com/Kanahiro/ml2drender/tree/main/crates/python) (PyO3, abi3).
-- **Swift (iOS / macOS):** the Swift package in [`crates/apple`](https://github.com/Kanahiro/ml2drender/tree/main/crates/apple) (not published yet; build its XCFramework with `pnpm build:apple`). The same API as the JavaScript packages, with Swift names (`try MapRenderer(style: json)`, `try await renderer.renderTile(Tile(z: z, x: x, y: y))`, `image.pngData()`…), fetching with `URLSession` by default. `StyleTileOverlay` draws a style in MapKit.
+- **Swift (iOS / macOS):** the [Swift package](#installation) (`Package.swift` at the root, with the XCFramework attached to the release), from [`crates/apple`](https://github.com/Kanahiro/ml2drender/tree/main/crates/apple) (a C ABI over the core).
 - **Rust:** the `ml2drender` crate in [`crates/core`](https://github.com/Kanahiro/ml2drender/tree/main/crates/core) (not on crates.io). `Renderer::new(style, View::tile(z, x, y, 256))`, then `needs()` / `provide()` / `render()`.
 
 ## Conformance
@@ -294,7 +298,7 @@ packages/ml2drender-node/  Node-API addon package
 examples/browser/          demo (Vite + MapLibre GL JS)
 ```
 
-You need Node.js (version in `.node-version`), pnpm (version in `packageManager`), Rust via rustup (version in `rust-toolchain.toml`), and uv for Python. CI (`.github/workflows/build.yml`) builds and tests every package on Linux, macOS and Windows; `publish.yml` publishes to npm and PyPI.
+You need Node.js (version in `.node-version`), pnpm (version in `packageManager`), Rust via rustup (version in `rust-toolchain.toml`), and uv for Python. CI (`.github/workflows/build.yml`) builds and tests every package on Linux, macOS and Windows. To release, bump the version, run `prepare-release.yml` (it builds the Swift package's XCFramework, points `Package.swift` at it and drafts the release), then publish the draft: `publish.yml` publishes to npm and PyPI.
 
 Design constraints and conventions are described in [AGENTS.md](https://github.com/Kanahiro/ml2drender/blob/main/AGENTS.md) (in Japanese). Issues and pull requests are welcome. A change to rendering should keep `pnpm test:render` results unchanged, or explain why they change.
 

@@ -1,4 +1,6 @@
 # Runs on a published GitHub release (tag v<version>, publishes to both registries) or by hand.
+# Draft the release with prepare-release.yml, which attaches the Swift package's XCFramework and points
+# Package.swift at it (SwiftPM reads the package from the tag; there is no registry to publish to).
 # Publish the version in the repository (all packages share it) to npm and PyPI.
 #   npm:  @ml2drender/wasm, @ml2drender/node and its platform packages (@ml2drender/node-<platform>-<arch>)
 #   PyPI: ml2drender (wheels only)
@@ -48,7 +50,11 @@ jobs:
           python=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/python/Cargo.toml)
           echo "@ml2drender/wasm $npm, @ml2drender/node $node, python $python"
           test "$npm" = "$node" && test "$npm" = "$python"
-          if [ "$GITHUB_EVENT_NAME" = release ]; then test "$TAG" = "v$npm"; fi
+          if [ "$GITHUB_EVENT_NAME" = release ]; then
+            test "$TAG" = "v$npm"
+            # The tag's Package.swift must name its own XCFramework (prepare-release.yml).
+            grep -q "/releases/download/$TAG/Ml2drenderFFI.xcframework.zip" Package.swift
+          fi
           echo "version=$npm" >> "$GITHUB_OUTPUT"
 
   build:

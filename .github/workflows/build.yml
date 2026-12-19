@@ -121,6 +121,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: sh scripts/build-apple.sh
       - run: swift test --package-path crates/apple
+      # The root Package.swift (for apps, with the release's XCFramework) still reads.
+      - run: swift package dump-package > /dev/null
       - name: Build for iOS
         working-directory: crates/apple
         run: |
