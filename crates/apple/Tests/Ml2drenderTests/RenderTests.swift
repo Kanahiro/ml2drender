@@ -146,7 +146,7 @@ final class RenderTests: XCTestCase {
         let view = View(center: LngLat(140, 37), zoom: 4, width: 64, height: 32)
         let west = View(center: LngLat(120, 37), zoom: 4, width: 64, height: 32)
         let first = try await renderer.renderView(view)
-        // Overlapping renders of one renderer take turns, and reuse what was loaded.
+        // Overlapping renders of one renderer reuse what was loaded.
         async let moved = renderer.renderView(west)
         async let again = renderer.renderView(view)
         let (m, a) = try await (moved, again)
@@ -285,6 +285,49 @@ final class RenderTests: XCTestCase {
         XCTAssertEqual(image.data.count, 32 * 32 * 4)
     }
 
+    func testOverlappingRenders() async throws {
+        // The renders of two tiles fetch at once (each tile's load waits for the other's), and a tile they both need
+        // is fetched once.
+        actor Gate {
+            var urls: [String] = []
+            var overlapped = false
+            var waiters: [CheckedContinuation<Void, Never>] = []
+            func arrive(_ url: String) async {
+                urls.append(url)
+                if Set(urls).isSuperset(of: ["test://1/0/0", "test://1/1/0"]) {
+                    overlapped = true
+                    open()
+                } else if !overlapped {
+                    await withCheckedContinuation { waiters.append($0) }
+                }
+            }
+            func open() {
+                waiters.forEach { $0.resume() }
+                waiters = []
+            }
+        }
+        let gate = Gate()
+        var object = styleObject
+        object["sources"] = ["points": ["type": "vector", "tiles": ["test://{z}/{x}/{y}"]]]
+        var layer = pointsLayer
+        layer["source-layer"] = "points"
+        object["layers"] = [layer]
+        let renderer = try MapRenderer(style: json(object), loadResource: { await gate.arrive($0); return nil })
+        // Rendering one tile at a time, the first load never returns: give up after a while.
+        let timeout = Task {
+            try await Task.sleep(nanoseconds: 5_000_000_000)
+            await gate.open()
+        }
+        async let west = renderer.renderTile(Tile(z: 1, x: 0, y: 0, tileSize: 512))
+        async let east = renderer.renderTile(Tile(z: 1, x: 1, y: 0, tileSize: 512))
+        async let again = renderer.renderTile(Tile(z: 1, x: 0, y: 0, tileSize: 512, pixelRatio: 2))
+        _ = try await (west, east, again)
+        timeout.cancel()
+        let (overlapped, urls) = await (gate.overlapped, gate.urls)
+        XCTAssert(overlapped, "\(urls)")
+        XCTAssertEqual(urls.count, Set(urls).count)
+    }
+
     func testFailureCancelsOtherLoads() async throws {
         struct Offline: Error {}
         actor Flags {
@@ -292,7 +335,9 @@ final class RenderTests: XCTestCase {
             func finish() { finished = true }
         }
         let flags = Flags()
-        let renderer = try MapRenderer(style: twoSources("test://fail", "test://pending"), loadResource: { url in
+        // Whichever of the two loads comes first.
+        for order in [("test://fail", "test://pending"), ("test://pending", "test://fail")] {
+        let renderer = try MapRenderer(style: twoSources(order.0, order.1), loadResource: { url in
             if url == "test://fail" { throw Offline() }
             do {
                 try await Task.sleep(nanoseconds: 10_000_000_000)
@@ -305,6 +350,30 @@ final class RenderTests: XCTestCase {
         await assertThrows({ try await renderer.renderTile(Tile(z: 0, x: 0, y: 0, tileSize: 32)) }, { $0 is Offline })
         let finished = await flags.finished
         XCTAssert(finished)
+        }
+    }
+
+    func testCancelStopsLoads() async throws {
+        actor Flags {
+            var cancelled = false
+            func cancel() { cancelled = true }
+        }
+        let flags = Flags()
+        let renderer = try MapRenderer(style: style, loadResource: { _ in
+            do {
+                try await Task.sleep(nanoseconds: 10_000_000_000)
+            } catch {
+                await flags.cancel()
+                throw error
+            }
+            return nil
+        })
+        let render = Task { try await renderer.renderTile(Tile(z: 0, x: 0, y: 0, tileSize: 32)) }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        render.cancel()
+        await assertThrows({ try await render.value }, { $0 is CancellationError })
+        let cancelled = await flags.cancelled
+        XCTAssert(cancelled)
     }
 
     func testDefaultLoaderReadsFiles() async throws {

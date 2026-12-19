@@ -61,6 +61,9 @@ final class Core {
 
     func setKeepBuckets(_ keep: Bool) { ml2d_renderer_set_keep_buckets(handle, keep) }
 
+    /// Tiles needed or provided from now on are kept for render `ticket` (see ``render(retaining:)``).
+    func setTicket(_ ticket: UInt64) { ml2d_renderer_set_ticket(handle, ticket) }
+
     func needs() throws -> [String] {
         let list = try take(ml2d_renderer_needs(handle))
         return list.isEmpty ? [] : String(decoding: list, as: UTF8.self).components(separatedBy: "\n")
@@ -73,9 +76,10 @@ final class Core {
         }
     }
 
-    func render() throws -> Data { try take(ml2d_renderer_render(handle)) }
+    /// Keeps the tiles of renders with tickets from `oldest` on.
+    func render(retaining oldest: UInt64) throws -> Data { try take(ml2d_renderer_render(handle, oldest)) }
 
-    func exportTile() throws -> Data { try take(ml2d_renderer_export_tile(handle)) }
+    func exportTile(retaining oldest: UInt64) throws -> Data { try take(ml2d_renderer_export_tile(handle, oldest)) }
 }
 
 /// Tile z/x/y of `grid` (JSON) of the CRS `projjson`: its box, its height over its width, and the grid's CRS units
