@@ -17,7 +17,7 @@ let points = json([
     "type": "FeatureCollection",
     "features": [["type": "Feature", "properties": [:], "geometry": ["type": "Point", "coordinates": [140.0, 37.0]]]],
 ])
-let load: MapRenderer.Loader = { $0 == "test://points.geojson" ? points : nil }
+let loadPoints: MapRenderer.Loader = { $0 == "test://points.geojson" ? points : nil }
 
 let red: [UInt8] = [255, 0, 0, 255]
 let white: [UInt8] = [255, 255, 255, 255]
@@ -68,7 +68,7 @@ actor Calls {
 
 final class RenderTests: XCTestCase {
     func testRenderTile() async throws {
-        let renderer = try MapRenderer(style: style, loadResource: load)
+        let renderer = try MapRenderer(style: style, loadResource: loadPoints)
         let image = try await renderer.renderTile(Tile(z: 5, x: 28, y: 12, pixelRatio: 2))
         XCTAssertEqual([image.width, image.height, image.data.count], [512, 512, 512 * 512 * 4])
         let pixels = Set(stride(from: 0, to: image.data.count, by: 4).map { Array(image.data[$0..<$0 + 4]) })
@@ -83,7 +83,7 @@ final class RenderTests: XCTestCase {
         let clamped = try await image.jpegData(quality: 1000)
         let best = try await image.jpegData(quality: 100)
         XCTAssertEqual(clamped, best)
-        await assertThrows({ try await image.jpegData(quality: .nan) }, invalidArgument)
+        await assertThrows({ try await image.jpegData(quality: Double.nan) }, invalidArgument)
         for bad in [Tile(z: 31, x: 0, y: 0), Tile(z: 2, x: 4, y: 0), Tile(z: 2, x: 0, y: 0, tileSize: 0)] {
             await assertThrows({ try await renderer.renderTile(bad) }, invalidArgument)
         }
@@ -130,7 +130,7 @@ final class RenderTests: XCTestCase {
         let view = View(center: LngLat(140, 37), zoom: 4, width: 64, height: 32)
         for (ttl, loads) in [(0.0, 2), (.infinity, 1)] {
             let calls = Calls()
-            let renderer = try MapRenderer(style: style, loadResource: { await calls.add($0); return try await load($0) }, cacheTTL: ttl)
+            let renderer = try MapRenderer(style: style, loadResource: { await calls.add($0); return try await loadPoints($0) }, cacheTTL: ttl)
             let first = try await renderer.renderView(view)
             let second = try await renderer.renderView(view)
             XCTAssertEqual(second.data, first.data)
@@ -142,7 +142,7 @@ final class RenderTests: XCTestCase {
 
     func testReuse() async throws {
         let calls = Calls()
-        let renderer = try MapRenderer(style: style, loadResource: { await calls.add($0); return try await load($0) })
+        let renderer = try MapRenderer(style: style, loadResource: { await calls.add($0); return try await loadPoints($0) })
         let view = View(center: LngLat(140, 37), zoom: 4, width: 64, height: 32)
         let west = View(center: LngLat(120, 37), zoom: 4, width: 64, height: 32)
         let first = try await renderer.renderView(view)
@@ -161,7 +161,7 @@ final class RenderTests: XCTestCase {
         // Longitude/latitude: the point is in the middle of 130..150 E, 32..42 N.
         let datum: [String: Any] = ["ellipsoid": ["semi_major_axis": 6378137, "inverse_flattening": 298.257223563]]
         let longlat = json(["type": "GeographicCRS", "datum": datum])
-        let renderer = try MapRenderer(style: style, loadResource: load)
+        let renderer = try MapRenderer(style: style, loadResource: loadPoints)
         let crs = try renderer.projected(Crs(projjson: longlat))
         let box = ProjectedBox(minX: 130, minY: 32, maxX: 150, maxY: 42, size: 64, pixelRatio: 2)
         var image = try await crs.render(box)
@@ -224,8 +224,9 @@ final class RenderTests: XCTestCase {
         XCTAssertEqual(glStyle["projection"] as? [String: String], ["type": "longlat"])
         let sources = glStyle["sources"] as! [String: [String: Any]]
         XCTAssertEqual(Array(sources.keys), ["points"])
-        XCTAssertEqual(sources["points"]?["type"] as? String, "vector")
-        XCTAssertEqual(sources["points"]?["tiles"] as? [String], ["https://example.com/points/{z}/{x}/{y}.pbf"])
+        let pointsSource = sources["points"] ?? [:]
+        XCTAssertEqual(pointsSource["type"] as? String, "vector")
+        XCTAssertEqual(pointsSource["tiles"] as? [String], ["https://example.com/points/{z}/{x}/{y}.pbf"])
         XCTAssertEqual((glStyle["layers"] as! [[String: Any]])[1]["source-layer"] as? String, "points")
         // toStyle needs the name GL JS knows the CRS by.
         XCTAssertThrowsError(try crs.toStyle { _ in "" }) { XCTAssert(invalidArgument($0)) }
@@ -307,13 +308,16 @@ final class RenderTests: XCTestCase {
     }
 
     func testDefaultLoaderReadsFiles() async throws {
+        #if !canImport(Darwin)
+        throw XCTSkip("URLSession reads file URLs on Apple platforms only")
+        #endif
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("ml2drender-points.geojson")
         try points.write(to: file)
         var object = styleObject
         object["sources"] = ["points": ["type": "geojson", "data": file.absoluteString]]
         let view = View(center: LngLat(140, 37), zoom: 4, width: 64, height: 32)
         let image = try await MapRenderer(style: json(object)).renderView(view)
-        let expected = try await MapRenderer(style: style, loadResource: load).renderView(view)
+        let expected = try await MapRenderer(style: style, loadResource: loadPoints).renderView(view)
         XCTAssertEqual(image.data, expected.data)
     }
 }
